@@ -1,3 +1,11 @@
+# [1.21.0](https://github.com/stravin-dev/core/compare/v1.20.0...v1.21.0) (2026-11-29)
+
+
+### Features
+
+* **node:** add GitData/DeleteRef gRPC RPC ([#215](https://github.com/stravin-dev/core/issues/215)) ([116d6d5](https://github.com/stravin-dev/core/commit/116d6d505f3991cca29b74baa6e2e3bcdd401ba7))
+* **node:** add GitData/DeleteRef gRPC RPC ([#216](https://github.com/stravin-dev/core/issues/216)) ([8855ca0](https://github.com/stravin-dev/core/commit/8855ca05c3cad650f302de631df7035702526a20))
+
 # [1.20.0](https://github.com/stravin-dev/core/compare/v1.19.2...v1.20.0) (2026-11-29)
 
 
