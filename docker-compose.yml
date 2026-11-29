@@ -131,7 +131,7 @@ services:
       STRAVIN_NODE_PEERS: "stravin-node:9090"
       STRAVIN_INTERNAL_GRPC_TOKEN: "${STRAVIN_INTERNAL_GRPC_TOKEN:-stravin-local-internal-grpc-token}"
       STRAVIN_GRPC_ALLOW_INSECURE: "${STRAVIN_GRPC_ALLOW_INSECURE:-true}"
-      STRAVIN_AUTH_TOKENS: "${STRAVIN_AUTH_TOKENS:-local:dev:stravin-local-dev-token}"
+      STRAVIN_AUTH_TOKENS: "${STRAVIN_AUTH_TOKENS:-local:dev:stravin-local-dev-token,default:platform:stravin-local-platform-token}"
       STRAVIN_AUTH_URL: "${STRAVIN_AUTH_URL:-}"
       STRAVIN_AUTH_TENANT_ID: "${STRAVIN_AUTH_TENANT_ID:-default}"
       STRAVIN_SSH_AUTHORIZED_KEYS: "${STRAVIN_SSH_AUTHORIZED_KEYS:-}"
