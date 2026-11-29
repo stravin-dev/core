@@ -216,8 +216,13 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := AuthorizeRepoOperation(principal, route.repo, route.op); err != nil {
-		h.metrics.RecordRequest(ctx, "http", route.metricOp, strconv.Itoa(http.StatusForbidden), "forbidden", time.Since(start))
-		http.Error(w, "forbidden", http.StatusForbidden)
+		if route.op == rpc.OpReceivePack && AuthorizeRepoOperation(principal, route.repo, rpc.OpUploadPack) == nil {
+			h.metrics.RecordRequest(ctx, "http", route.metricOp, strconv.Itoa(http.StatusForbidden), "forbidden", time.Since(start))
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		h.metrics.RecordRequest(ctx, "http", route.metricOp, strconv.Itoa(http.StatusNotFound), "not_found", time.Since(start))
+		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
 
@@ -308,7 +313,8 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case completeEOF && IsCacheableV2FullCloneFetch(reqBytes):
 				cacheKey := UploadPackCacheKey(route.repo, rpcMeta.GitProtocol, reqBytes)
-				cachedResp, finish, hit, waitErr := h.packCache.GetOrJoin(ctx, cacheKey)
+				cacheCtx := WithPackCacheRepo(ctx, route.repo)
+				cachedResp, finish, hit, waitErr := h.packCache.GetOrJoin(cacheCtx, cacheKey)
 				if waitErr != nil {
 					h.handleProxyError(w, ctx, sw, route, waitErr, start)
 					return

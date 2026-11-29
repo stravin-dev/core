@@ -708,13 +708,13 @@ func TestHTTPHandler_JWKSRepoScopesRevocationAndFailClosed(t *testing.T) {
 		t.Fatalf("git:read receive-pack status = %d, want 403", rec.Code)
 	}
 
-	// 3. git:read pinned to repo "core" denied on repo "west" -> 403
+	// 3. git:read pinned to repo "core" denied on repo "west" -> 404 (no existence oracle, #210)
 	req = httptest.NewRequest(http.MethodGet, "/acme/west.git/info/refs?service=git-upload-pack", nil)
 	req.Header.Set("Authorization", "Bearer "+readTok)
 	rec = httptest.NewRecorder()
 	env.handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("repo-pinned token on other repo status = %d, want 403", rec.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("repo-pinned token on other repo status = %d, want 404", rec.Code)
 	}
 
 	// 4. git:write allowed on git-receive-pack -> 200

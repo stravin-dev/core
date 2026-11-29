@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"golang.org/x/crypto/ssh"
 
 	"stravin.dev/core/internal/edge"
@@ -152,6 +153,53 @@ func TestLoadAuthenticatorFromEnv_StaticDefaultAndJWKSMode(t *testing.T) {
 		}
 		if err := authorizer.AuthorizeSSHRepo(context.Background(), pDyn, "default/core", rpc.OpUploadPack); err != nil {
 			t.Fatalf("AuthorizeSSHRepo: %v", err)
+		}
+	})
+}
+
+func TestInitPackCacheFromEnv_S3GatingAndKMSFailClosed(t *testing.T) {
+	awsCfg := aws.Config{Region: "us-east-1"}
+
+	t.Run("does not implicitly enable S3 pack cache when only STRAVIN_S3_BUCKET is set", func(t *testing.T) {
+		t.Setenv("STRAVIN_PACK_CACHE_VALKEY_ADDR", "")
+		t.Setenv("STRAVIN_S3_BUCKET", "git-objects-us-east-1")
+		t.Setenv("STRAVIN_PACK_CACHE_S3_ENABLED", "")
+		t.Setenv("STRAVIN_KMS_KEY_ID", "")
+
+		coord, cleanup, err := initPackCacheFromEnv(awsCfg, nil, slog.Default())
+		if err != nil {
+			t.Fatalf("initPackCacheFromEnv: %v", err)
+		}
+		defer cleanup()
+		if coord != nil {
+			t.Fatal("expected nil PackCacheCoordinator when STRAVIN_PACK_CACHE_S3_ENABLED is not true")
+		}
+	})
+
+	t.Run("fails closed when S3 pack cache enabled and STRAVIN_KMS_KEY_ID is whitespace-only", func(t *testing.T) {
+		t.Setenv("STRAVIN_PACK_CACHE_VALKEY_ADDR", "")
+		t.Setenv("STRAVIN_S3_BUCKET", "git-objects-us-east-1")
+		t.Setenv("STRAVIN_PACK_CACHE_S3_ENABLED", "true")
+		t.Setenv("STRAVIN_KMS_KEY_ID", "   ")
+
+		if _, _, err := initPackCacheFromEnv(awsCfg, nil, slog.Default()); err == nil {
+			t.Fatal("expected fail-closed error when STRAVIN_KMS_KEY_ID is whitespace-only")
+		}
+	})
+
+	t.Run("enables S3 pack cache with KMS cipher when explicitly opted in", func(t *testing.T) {
+		t.Setenv("STRAVIN_PACK_CACHE_VALKEY_ADDR", "")
+		t.Setenv("STRAVIN_S3_BUCKET", "git-objects-us-east-1")
+		t.Setenv("STRAVIN_PACK_CACHE_S3_ENABLED", "true")
+		t.Setenv("STRAVIN_KMS_KEY_ID", "alias/stravin-local-dev")
+
+		coord, cleanup, err := initPackCacheFromEnv(awsCfg, nil, slog.Default())
+		if err != nil {
+			t.Fatalf("initPackCacheFromEnv: %v", err)
+		}
+		defer cleanup()
+		if coord == nil {
+			t.Fatal("expected non-nil PackCacheCoordinator when STRAVIN_PACK_CACHE_S3_ENABLED=true")
 		}
 	})
 }
