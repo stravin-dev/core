@@ -1,3 +1,11 @@
+## [1.19.1](https://github.com/stravin-dev/core/compare/v1.19.0...v1.19.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **pack:** charge external REF_DELTA bases against MaxTotalUncompressed ([10af1f6](https://github.com/stravin-dev/core/commit/10af1f61e88c82476456f6b8a180b8bbc0b65d23))
+* **pack:** charge external REF_DELTA bases against MaxTotalUncompressed ([#211](https://github.com/stravin-dev/core/issues/211)) ([85ad34b](https://github.com/stravin-dev/core/commit/85ad34b9ed3b16b263c41da39a9df8b16ac886f8))
+
 # [1.19.0](https://github.com/stravin-dev/core/compare/v1.18.0...v1.19.0) (2026-11-29)
 
 
