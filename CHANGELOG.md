@@ -1,3 +1,19 @@
+# [1.18.0](https://github.com/stravin-dev/core/compare/v1.17.0...v1.18.0) (2026-11-29)
+
+
+### Bug Fixes
+
+* **security:** enforce JWT ref_globs, commit_oid, rev_epoch and eliminate cross-tenant oracle ([2e72c03](https://github.com/stravin-dev/core/commit/2e72c0322c34439aff00e4e9e6887853ee7c0400))
+* **security:** enforce JWT ref_globs, commit_oid, rev_epoch and eliminate cross-tenant oracle ([#204](https://github.com/stravin-dev/core/issues/204)) ([9083f87](https://github.com/stravin-dev/core/commit/9083f87e1432428daff6d70a71d911115669b2d3))
+
+
+### Features
+
+* **edge:** bounded multi-segment Git paths & Valkey route map (ADR-0006) ([a8e0c24](https://github.com/stravin-dev/core/commit/a8e0c2476cce582aabc7f628fd976aa7cf8061f1))
+* **edge:** bounded multi-segment Git paths & Valkey route map (ADR-0006) ([#201](https://github.com/stravin-dev/core/issues/201)) ([397f720](https://github.com/stravin-dev/core/commit/397f720e67555d55032fb1d0bce5e55f160a0240))
+* **telemetry:** add per-stack core-otel-collector forwarding to stravin-obs ([db059a0](https://github.com/stravin-dev/core/commit/db059a0a3eb46a514d577ac4e42444205c7865e6))
+* **telemetry:** add per-stack core-otel-collector forwarding to stravin-obs + NATS/Valkey metrics ([#200](https://github.com/stravin-dev/core/issues/200)) ([b16418b](https://github.com/stravin-dev/core/commit/b16418b532280560e916cc48480ffafa4e2a4b2e))
+
 # [1.17.0](https://github.com/stravin-dev/core/compare/v1.16.0...v1.17.0) (2026-11-28)
 
 
