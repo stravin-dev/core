@@ -1,3 +1,11 @@
+# [1.22.0](https://github.com/stravin-dev/core/compare/v1.21.0...v1.22.0) (2026-11-29)
+
+
+### Features
+
+* **node:** support refs/tags/* deletion in GitData/DeleteRef ([#217](https://github.com/stravin-dev/core/issues/217)) ([e069242](https://github.com/stravin-dev/core/commit/e069242f3b59bf475124b6d89d20be3676cf1941))
+* **node:** support refs/tags/* deletion in GitData/DeleteRef ([#218](https://github.com/stravin-dev/core/issues/218)) ([9438b50](https://github.com/stravin-dev/core/commit/9438b504b82fc2b790d94e65b12d2d1eec052fcd))
+
 # [1.21.0](https://github.com/stravin-dev/core/compare/v1.20.0...v1.21.0) (2026-11-29)
 
 
