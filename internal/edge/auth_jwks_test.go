@@ -191,6 +191,7 @@ type mockValkeyRevocationServer struct {
 	ln      net.Listener
 	mu      sync.Mutex
 	revoked map[string]bool
+	epochs  map[string]string
 	failErr string
 	hits    atomic.Int64
 	wg      sync.WaitGroup
@@ -205,6 +206,7 @@ func startMockValkeyRevocationServer(t *testing.T) *mockValkeyRevocationServer {
 	s := &mockValkeyRevocationServer{
 		ln:      ln,
 		revoked: make(map[string]bool),
+		epochs:  make(map[string]string),
 	}
 	s.wg.Add(1)
 	go func() {
@@ -232,6 +234,12 @@ func (s *mockValkeyRevocationServer) Addr() string {
 func (s *mockValkeyRevocationServer) SetRevoked(key string, v bool) {
 	s.mu.Lock()
 	s.revoked[key] = v
+	s.mu.Unlock()
+}
+
+func (s *mockValkeyRevocationServer) SetRevEpochRaw(key, val string) {
+	s.mu.Lock()
+	s.epochs[key] = val
 	s.mu.Unlock()
 }
 
@@ -264,6 +272,7 @@ func (s *mockValkeyRevocationServer) serveConn(c net.Conn) {
 		s.mu.Lock()
 		failMsg := s.failErr
 		isRevoked := s.revoked[key]
+		epochVal, hasEpoch := s.epochs[key]
 		s.mu.Unlock()
 
 		if failMsg != "" {
@@ -278,9 +287,12 @@ func (s *mockValkeyRevocationServer) serveConn(c net.Conn) {
 				_, _ = c.Write([]byte(":0\r\n"))
 			}
 		case "GET":
-			if isRevoked {
+			switch {
+			case hasEpoch:
+				_, _ = fmt.Fprintf(c, "$%d\r\n%s\r\n", len(epochVal), epochVal)
+			case isRevoked:
 				_, _ = c.Write([]byte("$1\r\n1\r\n"))
-			} else {
+			default:
 				_, _ = c.Write([]byte("$-1\r\n"))
 			}
 		default:
@@ -851,5 +863,90 @@ func TestJWKSAuthenticator_BackgroundRefreshAndSSHFallback(t *testing.T) {
 	}
 	if _, err := authNoSSH.AuthenticateSSHKey(context.Background(), pub); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("expected ErrUnauthorized without SSHFallback, got %v", err)
+	}
+}
+
+func TestJWKSAuthenticator_RevEpochEnforcementAndFailClosed(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	signer := newEd25519TestSigner(t, "kid-1")
+
+	valkey := startMockValkeyRevocationServer(t)
+	defer valkey.Close()
+
+	checker, err := NewValkeyRevocationChecker(ValkeyRevocationConfig{
+		Addr:         valkey.Addr(),
+		ReadTimeout:  200 * time.Millisecond,
+		WriteTimeout: 200 * time.Millisecond,
+		DialTimeout:  200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewValkeyRevocationChecker: %v", err)
+	}
+	defer func() { _ = checker.Close() }()
+
+	ks, err := NewJWKSKeySet(context.Background(), JWKSKeySetConfig{
+		StaticJWKS: marshalJWKS(t, signer),
+	})
+	if err != nil {
+		t.Fatalf("NewJWKSKeySet: %v", err)
+	}
+	defer func() { _ = ks.Close() }()
+
+	auth, err := NewJWKSAuthenticator(JWKSAuthenticatorConfig{
+		Issuer:            "stravin-auth",
+		Audience:          "stravin-edge",
+		KeyProvider:       ks,
+		RevocationChecker: checker,
+		RequireRevocation: true,
+		Now:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewJWKSAuthenticator: %v", err)
+	}
+
+	makeTok := func(epoch int64) string {
+		claims := baseValidClaims(now)
+		claims["rev_epoch"] = epoch
+		return signer.signJWT(t, nil, claims)
+	}
+
+	// 1. Negative rev_epoch in JWT is rejected during claim validation.
+	if _, err := auth.AuthenticateToken(context.Background(), makeTok(-1)); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("negative rev_epoch err = %v, want ErrUnauthorized", err)
+	}
+
+	// 2. No stored epoch -> rev_epoch 0 and 5 both succeed.
+	if _, err := auth.AuthenticateToken(context.Background(), makeTok(0)); err != nil {
+		t.Fatalf("rev_epoch=0 with unset store failed: %v", err)
+	}
+	if _, err := auth.AuthenticateToken(context.Background(), makeTok(5)); err != nil {
+		t.Fatalf("rev_epoch=5 with unset store failed: %v", err)
+	}
+
+	// 3. Stored epoch = 5 -> rev_epoch < 5 rejected, >= 5 allowed.
+	epochKey := DefaultValkeyRevEpochKeyPrefix + "acme:usr_01JDF9A1B2C3D4E5F6G7H8J9K0"
+	valkey.SetRevEpochRaw(epochKey, "5")
+
+	if _, err := auth.AuthenticateToken(context.Background(), makeTok(4)); !errors.Is(err, ErrUnauthorized) || !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("rev_epoch=4 < 5 err = %v, want ErrUnauthorized wrapping ErrTokenRevoked", err)
+	}
+	if _, err := auth.AuthenticateToken(context.Background(), makeTok(5)); err != nil {
+		t.Fatalf("rev_epoch=5 == 5 failed: %v", err)
+	}
+	if _, err := auth.AuthenticateToken(context.Background(), makeTok(6)); err != nil {
+		t.Fatalf("rev_epoch=6 > 5 failed: %v", err)
+	}
+
+	// 4. Corrupt stored epoch fails closed with ErrAuthUnavailable.
+	valkey.SetRevEpochRaw(epochKey, "not-an-int")
+	if _, err := auth.AuthenticateToken(context.Background(), makeTok(6)); !errors.Is(err, ErrAuthUnavailable) {
+		t.Fatalf("corrupt stored rev_epoch err = %v, want ErrAuthUnavailable", err)
+	}
+
+	// 5. Valkey outage fails closed with ErrAuthUnavailable.
+	valkey.SetRevEpochRaw(epochKey, "5")
+	valkey.SetFailError("LOADING")
+	if _, err := auth.AuthenticateToken(context.Background(), makeTok(6)); !errors.Is(err, ErrAuthUnavailable) {
+		t.Fatalf("valkey error on rev_epoch err = %v, want ErrAuthUnavailable", err)
 	}
 }

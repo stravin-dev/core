@@ -639,10 +639,10 @@ func TestHTTPHandler_PackCache_AuthBeforeCacheHit(t *testing.T) {
 		t.Fatal("SECURITY VIOLATION: leaked cached pack to invalid token caller")
 	}
 
-	// 3c. Valid token belonging to a DIFFERENT tenant ("beta") -> 403
+	// 3c. Valid token belonging to a DIFFERENT tenant ("beta") -> uniform 404 (no existence oracle)
 	code, body = doPost("Bearer tok-beta")
-	if code != http.StatusForbidden {
-		t.Fatalf("cross-tenant status = %d, want 403", code)
+	if code != http.StatusNotFound {
+		t.Fatalf("cross-tenant status = %d, want 404", code)
 	}
 	if strings.Contains(body, "SECRET-PRIVATE-PACK") {
 		t.Fatal("SECURITY VIOLATION: leaked cached pack across tenants")

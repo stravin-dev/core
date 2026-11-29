@@ -31,6 +31,8 @@ const (
 	HeaderRepoID      = "x-stravin-repo-id"
 	HeaderOperation   = "x-stravin-operation"
 	HeaderTraceParent = "traceparent"
+	HeaderCommitOID   = "x-stravin-commit-oid"
+	HeaderRefGlob     = "x-stravin-ref-glob"
 )
 
 // Operation identifies the Git wire service being streamed.
@@ -58,9 +60,11 @@ type RequestMeta struct {
 	Operation   Operation
 	TraceParent string
 	GitProtocol string
+	CommitOID   string
+	RefGlobs    []string
 }
 
-// Validate checks that TenantID, RepoID, Operation, and optional TraceParent/GitProtocol are well-formed.
+// Validate checks that TenantID, RepoID, Operation, and optional TraceParent/GitProtocol/CommitOID/RefGlobs are well-formed.
 func (m RequestMeta) Validate() error {
 	if err := m.TenantID.Validate(); err != nil {
 		return err
@@ -80,7 +84,28 @@ func (m RequestMeta) Validate() error {
 			return errors.New("rpc: invalid git-protocol header")
 		}
 	}
+	if m.CommitOID != "" && !isValidHexOID(m.CommitOID) {
+		return errors.New("rpc: invalid commit_oid header")
+	}
+	for _, g := range m.RefGlobs {
+		if g == "" || strings.ContainsAny(g, "\r\n\x00") {
+			return errors.New("rpc: invalid ref_glob header")
+		}
+	}
 	return nil
+}
+
+func isValidHexOID(oid string) bool {
+	if len(oid) != 40 && len(oid) != 64 {
+		return false
+	}
+	for i := 0; i < len(oid); i++ {
+		c := oid[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // RepoKey returns the validated tenant.RepoKey for this request.
@@ -88,23 +113,41 @@ func (m RequestMeta) RepoKey() tenant.RepoKey {
 	return tenant.RepoKey{TenantID: m.TenantID, RepoID: m.RepoID}
 }
 
-// InjectMetadata validates meta and attaches it to outgoing gRPC metadata on ctx.
+// InjectMetadata validates meta and sets it on outgoing gRPC metadata on ctx,
+// overwriting or clearing any pre-existing Stravin authorization/routing headers
+// so untrusted client metadata cannot survive into stravin-node.
 func InjectMetadata(ctx context.Context, meta RequestMeta) (context.Context, error) {
 	if err := meta.Validate(); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	pairs := []string{
-		HeaderTenantID, string(meta.TenantID),
-		HeaderRepoID, string(meta.RepoID),
-		HeaderOperation, string(meta.Operation),
+	var md metadata.MD
+	if existing, ok := metadata.FromOutgoingContext(ctx); ok {
+		md = existing.Copy()
+	} else {
+		md = metadata.New(nil)
 	}
+	md.Set(HeaderTenantID, string(meta.TenantID))
+	md.Set(HeaderRepoID, string(meta.RepoID))
+	md.Set(HeaderOperation, string(meta.Operation))
 	if meta.TraceParent != "" {
-		pairs = append(pairs, HeaderTraceParent, meta.TraceParent)
+		md.Set(HeaderTraceParent, meta.TraceParent)
 	}
 	if meta.GitProtocol != "" {
-		pairs = append(pairs, HeaderGitProtocol, meta.GitProtocol)
+		md.Set(HeaderGitProtocol, meta.GitProtocol)
+	} else {
+		md.Delete(HeaderGitProtocol)
 	}
-	return metadata.AppendToOutgoingContext(ctx, pairs...), nil
+	if meta.CommitOID != "" {
+		md.Set(HeaderCommitOID, meta.CommitOID)
+	} else {
+		md.Delete(HeaderCommitOID)
+	}
+	if len(meta.RefGlobs) > 0 {
+		md.Set(HeaderRefGlob, meta.RefGlobs...)
+	} else {
+		md.Delete(HeaderRefGlob)
+	}
+	return metadata.NewOutgoingContext(ctx, md), nil
 }
 
 // ExtractMetadata reads and validates RequestMeta from incoming gRPC metadata on ctx.
@@ -113,12 +156,18 @@ func ExtractMetadata(ctx context.Context) (RequestMeta, error) {
 	if !ok {
 		return RequestMeta{}, status.Error(codes.InvalidArgument, "rpc: missing incoming metadata")
 	}
+	var refGlobs []string
+	if vals := md.Get(HeaderRefGlob); len(vals) > 0 {
+		refGlobs = append([]string(nil), vals...)
+	}
 	meta := RequestMeta{
 		TenantID:    tenant.TenantID(firstValue(md, HeaderTenantID)),
 		RepoID:      tenant.RepoID(firstValue(md, HeaderRepoID)),
 		Operation:   Operation(firstValue(md, HeaderOperation)),
 		TraceParent: firstValue(md, HeaderTraceParent),
 		GitProtocol: firstValue(md, HeaderGitProtocol),
+		CommitOID:   firstValue(md, HeaderCommitOID),
+		RefGlobs:    refGlobs,
 	}
 	if err := meta.Validate(); err != nil {
 		return RequestMeta{}, status.Error(codes.InvalidArgument, err.Error())

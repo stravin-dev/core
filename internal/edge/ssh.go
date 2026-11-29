@@ -499,8 +499,8 @@ func (s *SSHServer) executeGitCommand(connCtx context.Context, principal Princip
 	defer span.End()
 
 	if err := AuthorizeTenant(principal, repoKey.TenantID); err != nil {
-		s.metrics.RecordRequest(ctx, "ssh", metricOp, "error", "forbidden", time.Since(start))
-		_, _ = io.WriteString(ch.Stderr(), "fatal: permission denied\n")
+		s.metrics.RecordRequest(ctx, "ssh", metricOp, "error", "not_found", time.Since(start))
+		_, _ = io.WriteString(ch.Stderr(), "fatal: repository not found\n")
 		return 1
 	}
 
@@ -552,6 +552,8 @@ func (s *SSHServer) executeGitCommand(connCtx context.Context, principal Princip
 		Operation:   op,
 		TraceParent: telemetry.TraceparentFromContext(ctx),
 		GitProtocol: gitProtocol,
+		CommitOID:   principal.CommitOID,
+		RefGlobs:    append([]string(nil), principal.RefGlobs...),
 	}
 
 	stdin := NewByteLimitingReader(ctx, ch, s.limiter, repoKey.TenantID)
@@ -560,6 +562,11 @@ func (s *SSHServer) executeGitCommand(connCtx context.Context, principal Princip
 		if errors.Is(err, ErrRateLimited) {
 			s.metrics.RecordRequest(ctx, "ssh", metricOp, "error", "rate_limited", time.Since(start))
 			_, _ = io.WriteString(ch.Stderr(), "fatal: pack bandwidth limit exceeded\n")
+			return 1
+		}
+		if isPermissionDenied(err) {
+			s.metrics.RecordRequest(ctx, "ssh", metricOp, "error", "forbidden", time.Since(start))
+			_, _ = io.WriteString(ch.Stderr(), "fatal: permission denied\n")
 			return 1
 		}
 		s.metrics.RecordRequest(ctx, "ssh", metricOp, "error", "upstream", time.Since(start))

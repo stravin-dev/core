@@ -209,6 +209,12 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, span := h.metrics.StartIngressSpan(ctx, "http", route.metricOp, string(route.repo.TenantID), string(route.repo.RepoID), "")
 	defer span.End()
 
+	if err := AuthorizeTenant(principal, route.repo.TenantID); err != nil {
+		h.metrics.RecordRequest(ctx, "http", route.metricOp, strconv.Itoa(http.StatusNotFound), "not_found", time.Since(start))
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+
 	if err := AuthorizeRepoOperation(principal, route.repo, route.op); err != nil {
 		h.metrics.RecordRequest(ctx, "http", route.metricOp, strconv.Itoa(http.StatusForbidden), "forbidden", time.Since(start))
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -263,6 +269,8 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Operation:   route.op,
 		TraceParent: telemetry.TraceparentFromContext(ctx),
 		GitProtocol: extractHTTPGitProtocol(r.Header.Values("Git-Protocol")),
+		CommitOID:   principal.CommitOID,
+		RefGlobs:    append([]string(nil), principal.RefGlobs...),
 	}
 
 	sw := &smartHTTPStreamWriter{
@@ -291,7 +299,7 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		stdin = NewByteLimitingReader(ctx, body, h.limiter, route.repo.TenantID)
 		proxyCtx = metadata.AppendToOutgoingContext(ctx, headerStatelessRPC, "true")
 
-		if route.kind == routeUploadPack && h.packCache != nil && rpc.GitProtocolVersion(rpcMeta.GitProtocol) == "2" {
+		if route.kind == routeUploadPack && h.packCache != nil && principal.CommitOID == "" && rpc.GitProtocolVersion(rpcMeta.GitProtocol) == "2" {
 			reqBytes, completeEOF, readErr := readBoundedRequest(stdin, maxV2FetchCacheReqBytes)
 			if readErr != nil {
 				h.handleProxyError(w, ctx, sw, route, readErr, start)
@@ -432,6 +440,11 @@ func (h *HTTPHandler) handleProxyError(w http.ResponseWriter, ctx context.Contex
 		if !sw.wroteHeader {
 			http.Error(w, "invalid gzip request body", http.StatusBadRequest)
 		}
+	case isPermissionDenied(err):
+		h.metrics.RecordRequest(ctx, "http", route.metricOp, strconv.Itoa(http.StatusForbidden), "forbidden", time.Since(start))
+		if !sw.wroteHeader {
+			http.Error(w, "forbidden", http.StatusForbidden)
+		}
 	case isClientCanceled(ctx, err):
 		h.metrics.RecordRequest(ctx, "http", route.metricOp, strconv.Itoa(httpStatusClientClosedRequest), "client_canceled", time.Since(start))
 		if !sw.wroteHeader {
@@ -460,6 +473,7 @@ func isTransientInfoRefsError(ctx context.Context, err error) bool {
 		errors.Is(err, ErrRateLimited) ||
 		errors.Is(err, ErrInvalidGzipBody) ||
 		errors.Is(err, ErrDecompressedBodyTooLarge) ||
+		isPermissionDenied(err) ||
 		isClientCanceled(ctx, err) {
 		return false
 	}
@@ -478,6 +492,14 @@ func isClientCanceled(ctx context.Context, err error) bool {
 	}
 	var grpcErr interface{ GRPCStatus() *status.Status }
 	return errors.As(err, &grpcErr) && grpcErr.GRPCStatus().Code() == codes.Canceled
+}
+
+func isPermissionDenied(err error) bool {
+	if status.Code(err) == codes.PermissionDenied {
+		return true
+	}
+	var grpcErr interface{ GRPCStatus() *status.Status }
+	return errors.As(err, &grpcErr) && grpcErr.GRPCStatus().Code() == codes.PermissionDenied
 }
 
 func parseContentEncoding(headers []string) (string, bool) {

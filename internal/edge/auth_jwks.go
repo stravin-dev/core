@@ -31,13 +31,14 @@ type JWKSAuthenticatorConfig struct {
 	AllowedScopes     []string
 	KeyProvider       KeyProvider
 	RevocationChecker RevocationChecker
+	RevEpochChecker   RevEpochChecker
 	RequireRevocation bool
 	SSHFallback       Authenticator
 	Now               func() time.Time
 }
 
 // JWKSAuthenticator implements Authenticator by verifying stravin-auth JWTs locally
-// against a cached JWKS KeyProvider and checking the Valkey jti deny-list.
+// against a cached JWKS KeyProvider and checking the Valkey jti deny-list and principal rev_epoch.
 type JWKSAuthenticator struct {
 	issuer        string
 	audience      string
@@ -45,6 +46,7 @@ type JWKSAuthenticator struct {
 	allowedScopes map[string]struct{}
 	keys          KeyProvider
 	revocation    RevocationChecker
+	revEpoch      RevEpochChecker
 	sshFallback   Authenticator
 	now           func() time.Time
 }
@@ -64,8 +66,17 @@ func NewJWKSAuthenticator(cfg JWKSAuthenticatorConfig) (*JWKSAuthenticator, erro
 	if cfg.KeyProvider == nil {
 		return nil, errors.New("edge: jwks authenticator key provider is required")
 	}
+	revEpoch := cfg.RevEpochChecker
+	if revEpoch == nil && cfg.RevocationChecker != nil {
+		if rc, ok := cfg.RevocationChecker.(RevEpochChecker); ok {
+			revEpoch = rc
+		}
+	}
 	if cfg.RequireRevocation && cfg.RevocationChecker == nil {
 		return nil, errors.New("edge: revocation checker is required when RequireRevocation is enabled")
+	}
+	if cfg.RequireRevocation && revEpoch == nil {
+		return nil, errors.New("edge: revocation epoch checker is required when RequireRevocation is enabled")
 	}
 
 	skew := cfg.ClockSkew
@@ -99,6 +110,7 @@ func NewJWKSAuthenticator(cfg JWKSAuthenticatorConfig) (*JWKSAuthenticator, erro
 		allowedScopes: allowed,
 		keys:          cfg.KeyProvider,
 		revocation:    cfg.RevocationChecker,
+		revEpoch:      revEpoch,
 		sshFallback:   cfg.SSHFallback,
 		now:           nowFn,
 	}, nil
@@ -204,6 +216,15 @@ func (a *JWKSAuthenticator) AuthenticateToken(ctx context.Context, token string)
 			return Principal{}, fmt.Errorf("%w: %w", ErrUnauthorized, ErrTokenRevoked)
 		}
 	}
+	if a.revEpoch != nil {
+		minEpoch, err := a.revEpoch.PrincipalRevEpoch(ctx, principal.TenantID, principal.ActorID)
+		if err != nil {
+			return Principal{}, fmt.Errorf("%w: %w", ErrAuthUnavailable, err)
+		}
+		if principal.RevEpoch < minEpoch {
+			return Principal{}, fmt.Errorf("%w: %w", ErrUnauthorized, ErrTokenRevoked)
+		}
+	}
 
 	return principal, nil
 }
@@ -260,6 +281,9 @@ func (a *JWKSAuthenticator) validateClaims(c jwtClaims) (Principal, error) {
 	commitOID := strings.TrimSpace(c.CommitOID)
 	if commitOID != "" && !isValidGitOID(commitOID) {
 		return Principal{}, errors.New("edge: invalid commit_oid")
+	}
+	if c.RevEpoch < 0 {
+		return Principal{}, errors.New("edge: negative rev_epoch")
 	}
 
 	if !a.hasRecognizedScope(c.Scopes) {

@@ -232,10 +232,11 @@ func loadAuthenticatorFromEnv(ctx context.Context, logger *slog.Logger) (edge.Au
 		if valkeyAddr := strings.TrimSpace(os.Getenv("STRAVIN_AUTH_VALKEY_ADDR")); valkeyAddr != "" {
 			timeout := envDurationOrDefault("STRAVIN_AUTH_VALKEY_TIMEOUT", edge.DefaultValkeyRevocationTimeout)
 			vc, err := edge.NewValkeyRevocationChecker(edge.ValkeyRevocationConfig{
-				Addr:         valkeyAddr,
-				KeyPrefix:    strings.TrimSpace(os.Getenv("STRAVIN_AUTH_JTI_KEY_PREFIX")),
-				ReadTimeout:  timeout,
-				WriteTimeout: timeout,
+				Addr:              valkeyAddr,
+				KeyPrefix:         strings.TrimSpace(os.Getenv("STRAVIN_AUTH_JTI_KEY_PREFIX")),
+				RevEpochKeyPrefix: strings.TrimSpace(os.Getenv("STRAVIN_AUTH_REV_EPOCH_KEY_PREFIX")),
+				ReadTimeout:       timeout,
+				WriteTimeout:      timeout,
 			})
 			if err != nil {
 				cleanup()

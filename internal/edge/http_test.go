@@ -392,13 +392,13 @@ func TestHTTPHandler_AuthCrossTenantTraversalRateLimitAndLease(t *testing.T) {
 		t.Fatalf("expected 401 for missing auth, got %d", rec.Code)
 	}
 
-	// Cross-tenant access -> 403
+	// Cross-tenant access -> uniform 404 (no existence oracle)
 	req := httptest.NewRequest(http.MethodGet, "/beta/secret.git/info/refs?service=git-upload-pack", nil)
 	req.Header.Set("Authorization", "Bearer tok-acme")
 	rec = httptest.NewRecorder()
 	env.handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for cross-tenant access, got %d", rec.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for cross-tenant access, got %d", rec.Code)
 	}
 
 	// Path traversal -> 404
@@ -1281,13 +1281,13 @@ func TestHTTPHandler_NestedOrgRouteMapAndFailClosed(t *testing.T) {
 		}
 	}
 
-	// 2. Cross-tenant mapped nested path is rejected with 403 Forbidden.
+	// 2. Cross-tenant mapped nested path returns uniform 404 Not Found (no existence oracle).
 	crossReq := httptest.NewRequest(http.MethodGet, "/beta/eng/secret.git/info/refs?service=git-upload-pack", nil)
 	crossReq.Header.Set("Authorization", "Bearer tok-acme")
 	crossRec := httptest.NewRecorder()
 	env.handler.ServeHTTP(crossRec, crossReq)
-	if crossRec.Code != http.StatusForbidden {
-		t.Fatalf("cross-tenant nested path status = %d, want 403", crossRec.Code)
+	if crossRec.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant nested path status = %d, want 404", crossRec.Code)
 	}
 
 	// 3. Unmapped >2-segment path fails closed with 404 Not Found.

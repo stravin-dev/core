@@ -295,7 +295,7 @@ func (s *Server) handleUploadPack(ctx context.Context, meta rpc.RequestMeta, str
 	repo := meta.RepoKey()
 
 	if boolHeader(ctx, HeaderAdvertiseRefs) {
-		return nil, s.serveAdvertiseRefs(ctx, repo, meta.GitProtocol, stream)
+		return nil, s.serveAdvertiseRefs(ctx, repo, meta.GitProtocol, meta.CommitOID, stream)
 	}
 
 	statelessRPC := boolHeader(ctx, HeaderStatelessRPC)
@@ -325,6 +325,10 @@ func (s *Server) handleUploadPack(ctx context.Context, meta rpc.RequestMeta, str
 					}
 					return nil, status.Errorf(codes.Internal, "load refs %s: %v", repo, loadErr)
 				}
+				if meta.CommitOID != "" {
+					refs = filterRefsByCommitOID(refs, meta.CommitOID)
+					lsReq.Peel = false
+				}
 				if payload, needsFallback := encodeV2LsRefsResponse(refs, repoMeta.DefaultBranch, lsReq); !needsFallback {
 					w := &streamChunkWriter{stream: stream}
 					if _, wErr := w.Write(payload); wErr != nil {
@@ -332,7 +336,11 @@ func (s *Server) handleUploadPack(ctx context.Context, meta rpc.RequestMeta, str
 					}
 					return nil, stream.Send(&rpc.Frame{EOF: true, ExitCode: 0})
 				}
+			} else if meta.CommitOID != "" {
+				return nil, status.Error(codes.PermissionDenied, "node: commit-pinned ls-refs request rejected")
 			}
+		} else if isV2LsRefs && meta.CommitOID != "" {
+			return nil, status.Error(codes.PermissionDenied, "node: commit-pinned ls-refs request rejected")
 		}
 	}
 
@@ -364,15 +372,40 @@ func (s *Server) handleUploadPack(ctx context.Context, meta rpc.RequestMeta, str
 	))
 	defer execSpan.End()
 
+	execCtx, cancelExec := context.WithCancel(execCtx)
+	defer cancelExec()
+
 	stdinR, stdinW := io.Pipe()
 	pumpCtx, cancelPump := context.WithCancel(execCtx)
+	var (
+		pinErrMu sync.Mutex
+		pinErr   error
+	)
+	recordPinErr := func(err error) {
+		pinErrMu.Lock()
+		if pinErr == nil {
+			pinErr = err
+		}
+		pinErrMu.Unlock()
+		cancelExec()
+		_ = stdinW.CloseWithError(err)
+	}
+
+	var pumpDst io.Writer = stdinW
+	if meta.CommitOID != "" {
+		pumpDst = newCommitPinFilter(meta.CommitOID, rpc.GitProtocolVersion(meta.GitProtocol) == "2", stdinW)
+	}
+
 	var pumpWG sync.WaitGroup
 	pumpWG.Add(1)
 	go func() {
 		defer pumpWG.Done()
 		defer func() { _ = stdinW.Close() }()
 		if len(peekedBytes) > 0 {
-			if _, wErr := stdinW.Write(peekedBytes); wErr != nil {
+			if _, wErr := pumpDst.Write(peekedBytes); wErr != nil {
+				if errors.Is(wErr, errCommitOIDRejected) {
+					recordPinErr(wErr)
+				}
 				return
 			}
 		}
@@ -392,7 +425,10 @@ func (s *Server) handleUploadPack(ctx context.Context, meta rpc.RequestMeta, str
 				return
 			}
 			if len(frame.Data) > 0 {
-				if _, wErr := stdinW.Write(frame.Data); wErr != nil {
+				if _, wErr := pumpDst.Write(frame.Data); wErr != nil {
+					if errors.Is(wErr, errCommitOIDRejected) {
+						recordPinErr(wErr)
+					}
 					return
 				}
 			}
@@ -406,7 +442,7 @@ func (s *Server) handleUploadPack(ctx context.Context, meta rpc.RequestMeta, str
 
 	var stderrBuf bytes.Buffer
 	var bundleURI string
-	if !isV2LsRefs {
+	if !isV2LsRefs && meta.CommitOID == "" {
 		bundleURI = s.resolveBundleURI(execCtx, repo, meta.GitProtocol)
 	}
 
@@ -414,6 +450,7 @@ func (s *Server) handleUploadPack(ctx context.Context, meta rpc.RequestMeta, str
 		Repo:         repo,
 		RepoDir:      syncRes.Handle.Path(),
 		StatelessRPC: statelessRPC,
+		HideAllRefs:  meta.CommitOID != "",
 		GitProtocol:  meta.GitProtocol,
 		BundleURI:    bundleURI,
 		Stdin:        stdinR,
@@ -424,6 +461,14 @@ func (s *Server) handleUploadPack(ctx context.Context, meta rpc.RequestMeta, str
 	cancelPump()
 	_ = stdinR.Close()
 	pumpWG.Wait()
+
+	pinErrMu.Lock()
+	rejectedErr := pinErr
+	pinErrMu.Unlock()
+	if rejectedErr != nil {
+		recordSpanError(execSpan, rejectedErr)
+		return nil, status.Error(codes.PermissionDenied, rejectedErr.Error())
+	}
 
 	if stdoutW.writeErr != nil {
 		recordSpanError(execSpan, stdoutW.writeErr)
@@ -496,7 +541,7 @@ func (s *Server) acquireUploadPackSlot(ctx context.Context) (func(), error) {
 	}
 }
 
-func (s *Server) serveAdvertiseRefs(ctx context.Context, repoKey tenant.RepoKey, gitProtocol string, stream rpc.GitWireStream) error {
+func (s *Server) serveAdvertiseRefs(ctx context.Context, repoKey tenant.RepoKey, gitProtocol, commitOID string, stream rpc.GitWireStream) error {
 	var payload []byte
 	if rpc.GitProtocolVersion(gitProtocol) == "2" {
 		repoMeta, err := s.materializer.LoadRepoMeta(ctx, repoKey)
@@ -510,7 +555,7 @@ func (s *Server) serveAdvertiseRefs(ctx context.Context, repoKey tenant.RepoKey,
 			IncludeServiceHeader: boolHeader(ctx, HeaderSmartHTTPServiceHeader),
 			ServiceName:          string(rpc.OpUploadPack),
 			ObjectFormat:         repoMeta.EffectiveObjectFormat(),
-			AdvertiseBundleURI:   s.resolveBundleURI(ctx, repoKey, gitProtocol) != "",
+			AdvertiseBundleURI:   commitOID == "" && s.resolveBundleURI(ctx, repoKey, gitProtocol) != "",
 		}
 		payload = AdvertiseV2Capabilities(opts)
 	} else {
@@ -520,6 +565,9 @@ func (s *Server) serveAdvertiseRefs(ctx context.Context, repoKey tenant.RepoKey,
 				return status.Errorf(codes.NotFound, "repository %s not found", repoKey)
 			}
 			return status.Errorf(codes.Internal, "load refs %s: %v", repoKey, err)
+		}
+		if commitOID != "" {
+			refs = filterRefsByCommitOID(refs, commitOID)
 		}
 		opts := AdvertiseOptions{
 			IncludeServiceHeader: boolHeader(ctx, HeaderSmartHTTPServiceHeader),
