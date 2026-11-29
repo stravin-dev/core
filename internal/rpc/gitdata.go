@@ -32,6 +32,8 @@ const (
 	GitDataInitRepoMethod = "/" + GitDataServiceName + "/InitRepo"
 	// GitDataMergeRefsMethod is the full gRPC method path for MergeRefs.
 	GitDataMergeRefsMethod = "/" + GitDataServiceName + "/MergeRefs"
+	// GitDataDeleteRefMethod is the full gRPC method path for DeleteRef.
+	GitDataDeleteRefMethod = "/" + GitDataServiceName + "/DeleteRef"
 	// GitDataCodecName is the registered gRPC codec name for GitData JSON messages.
 	GitDataCodecName = "stravin-gitdata"
 
@@ -286,6 +288,21 @@ type MergeRefsResponse struct {
 	Strategy        string `json:"strategy"`
 }
 
+// DeleteRefRequest requests atomically deleting a branch ref with optional expected OID CAS check.
+type DeleteRefRequest struct {
+	TenantID    string `json:"tenant_id"`
+	RepoID      string `json:"repo_id"`
+	RefName     string `json:"ref_name"`
+	ExpectedOID string `json:"expected_oid,omitempty"`
+}
+
+// DeleteRefResponse returns the deleted ref name and its previous OID.
+type DeleteRefResponse struct {
+	Deleted     bool   `json:"deleted"`
+	RefName     string `json:"ref_name"`
+	PreviousOID string `json:"previous_oid"`
+}
+
 // GitDataBlobStream is the server-side stream for GetBlob responses.
 type GitDataBlobStream interface {
 	Send(*BlobChunk) error
@@ -307,6 +324,7 @@ type GitDataHandler interface {
 	GetCommitLog(ctx context.Context, req *GetCommitLogRequest) (*GetCommitLogResponse, error)
 	InitRepo(ctx context.Context, req *InitRepoRequest) (*InitRepoResponse, error)
 	MergeRefs(ctx context.Context, req *MergeRefsRequest) (*MergeRefsResponse, error)
+	DeleteRef(ctx context.Context, req *DeleteRefRequest) (*DeleteRefResponse, error)
 }
 
 // GitDataClient invokes GitData RPCs on stravin-node.
@@ -318,6 +336,7 @@ type GitDataClient interface {
 	GetCommitLog(ctx context.Context, req *GetCommitLogRequest, opts ...grpc.CallOption) (*GetCommitLogResponse, error)
 	InitRepo(ctx context.Context, req *InitRepoRequest, opts ...grpc.CallOption) (*InitRepoResponse, error)
 	MergeRefs(ctx context.Context, req *MergeRefsRequest, opts ...grpc.CallOption) (*MergeRefsResponse, error)
+	DeleteRef(ctx context.Context, req *DeleteRefRequest, opts ...grpc.CallOption) (*DeleteRefResponse, error)
 }
 
 // InjectGitDataMetadata validates tenantID and repoID and attaches routing headers
@@ -411,6 +430,10 @@ func RegisterGitDataServer(s grpc.ServiceRegistrar, h GitDataHandler) {
 			{
 				MethodName: "MergeRefs",
 				Handler:    gitDataMergeRefsHandler,
+			},
+			{
+				MethodName: "DeleteRef",
+				Handler:    gitDataDeleteRefHandler,
 			},
 		},
 		Streams: []grpc.StreamDesc{
@@ -562,6 +585,29 @@ func gitDataMergeRefsHandler(srv any, ctx context.Context, dec func(any) error, 
 	return interceptor(ctx, in, info, invoke)
 }
 
+func gitDataDeleteRefHandler(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+	in := new(DeleteRefRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	invoke := func(callCtx context.Context, req any) (any, error) {
+		r := req.(*DeleteRefRequest)
+		authedCtx, _, err := AuthorizeGitDataContext(callCtx, r.TenantID, r.RepoID)
+		if err != nil {
+			return nil, err
+		}
+		return srv.(GitDataHandler).DeleteRef(authedCtx, r)
+	}
+	if interceptor == nil {
+		return invoke(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: GitDataDeleteRefMethod,
+	}
+	return interceptor(ctx, in, info, invoke)
+}
+
 func gitDataGetBlobHandler(srv any, stream grpc.ServerStream) error {
 	in := new(GetBlobRequest)
 	if err := stream.RecvMsg(in); err != nil {
@@ -704,6 +750,22 @@ func (c *grpcGitDataClient) MergeRefs(ctx context.Context, req *MergeRefsRequest
 	out := new(MergeRefsResponse)
 	callOpts := append([]grpc.CallOption{grpc.ForceCodec(GitDataCodec())}, opts...)
 	if err := c.cc.Invoke(outCtx, GitDataMergeRefsMethod, req, out, callOpts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *grpcGitDataClient) DeleteRef(ctx context.Context, req *DeleteRefRequest, opts ...grpc.CallOption) (*DeleteRefResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "rpc: DeleteRef request is nil")
+	}
+	outCtx, err := ensureGitDataOutgoingMetadata(ctx, req.TenantID, req.RepoID)
+	if err != nil {
+		return nil, err
+	}
+	out := new(DeleteRefResponse)
+	callOpts := append([]grpc.CallOption{grpc.ForceCodec(GitDataCodec())}, opts...)
+	if err := c.cc.Invoke(outCtx, GitDataDeleteRefMethod, req, out, callOpts...); err != nil {
 		return nil, err
 	}
 	return out, nil
