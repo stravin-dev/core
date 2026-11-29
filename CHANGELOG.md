@@ -1,3 +1,11 @@
+# [1.20.0](https://github.com/stravin-dev/core/compare/v1.19.2...v1.20.0) (2026-11-29)
+
+
+### Features
+
+* **node:** add GitData/MergeRefs gRPC RPC ([#213](https://github.com/stravin-dev/core/issues/213)) ([aec9b8a](https://github.com/stravin-dev/core/commit/aec9b8ace3eefc89b84f1c868590d655a6b1915b))
+* **node:** add GitData/MergeRefs gRPC RPC ([#214](https://github.com/stravin-dev/core/issues/214)) ([95231ed](https://github.com/stravin-dev/core/commit/95231ed821d5bc4632816f48292a53961c0d362f))
+
 ## [1.19.2](https://github.com/stravin-dev/core/compare/v1.19.1...v1.19.2) (2026-11-29)
 
 
