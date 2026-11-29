@@ -288,7 +288,7 @@ type MergeRefsResponse struct {
 	Strategy        string `json:"strategy"`
 }
 
-// DeleteRefRequest requests atomically deleting a branch ref with optional expected OID CAS check.
+// DeleteRefRequest requests atomically deleting a branch or tag ref with optional expected OID CAS check.
 type DeleteRefRequest struct {
 	TenantID    string `json:"tenant_id"`
 	RepoID      string `json:"repo_id"`

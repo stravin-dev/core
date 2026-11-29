@@ -108,6 +108,7 @@ type mergeTestFixture struct {
 	repoKey         tenant.RepoKey
 	client          rpc.GitDataClient
 	mat             *Materializer
+	metaStore       *fakeMetadataStore
 	baseOID         string
 	cleanHeadOID    string
 	ffHeadOID       string
@@ -313,6 +314,7 @@ func setupMergeRefsFixture(t *testing.T) *mergeTestFixture {
 		repoKey:         rk,
 		client:          rpc.NewGRPCGitDataClient(cc),
 		mat:             mat,
+		metaStore:       metaStore,
 		baseOID:         baseOID,
 		cleanHeadOID:    cleanHeadOID,
 		ffHeadOID:       ffHeadOID,
