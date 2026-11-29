@@ -76,6 +76,7 @@ type UploadPackRequest struct {
 	RepoDir       string
 	AdvertiseRefs bool
 	StatelessRPC  bool
+	HideAllRefs   bool
 	GitProtocol   string
 	BundleURI     string
 	Stdin         io.Reader
@@ -288,6 +289,9 @@ func (e *SubprocessExecutor) ExecUploadPack(ctx context.Context, req UploadPackR
 		"-c", "pack.windowMemory=" + e.pack.WindowMemory,
 		"-c", "pack.compression=" + strconv.Itoa(e.pack.Compression),
 		"-c", "pack.allowPackReuse=" + e.pack.AllowReuse,
+	}
+	if req.HideAllRefs {
+		args = append(args, "-c", "transfer.hideRefs=refs/")
 	}
 	if req.BundleURI != "" {
 		if err := ValidateBundleURI(req.BundleURI); err != nil {

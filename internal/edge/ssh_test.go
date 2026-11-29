@@ -135,7 +135,7 @@ func TestSSHServer_EndToEndAuthStreamingIsolationAndLease(t *testing.T) {
 		t.Fatalf("expected W3C traceparent from ssh session")
 	}
 
-	// 4. Cross-tenant SSH request fails closed with permission denied.
+	// 4. Cross-tenant SSH request fails closed with uniform repository not found (no existence oracle).
 	sessCross, err := client.NewSession()
 	if err != nil {
 		t.Fatalf("NewSession cross-tenant: %v", err)
@@ -146,8 +146,8 @@ func TestSSHServer_EndToEndAuthStreamingIsolationAndLease(t *testing.T) {
 		t.Fatalf("expected cross-tenant ssh command to fail")
 	}
 	_ = sessCross.Close()
-	if !strings.Contains(crossStderr.String(), "permission denied") {
-		t.Fatalf("expected permission denied on stderr, got %q", crossStderr.String())
+	if crossStderr.String() != "fatal: repository not found\n" {
+		t.Fatalf("expected uniform repository not found on stderr, got %q", crossStderr.String())
 	}
 
 	// 5. Expired write lease rejects SSH git-receive-pack.

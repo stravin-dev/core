@@ -165,6 +165,32 @@ func (h *ReceivePackHandler) HandleReceivePack(ctx context.Context, meta rpc.Req
 	useSideBand := caps["side-band-64k"]
 	reportStatus := caps["report-status"] || useSideBand
 
+	// 0. Enforce JWT ref_globs restriction before touching storage or pack ingestion.
+	if len(meta.RefGlobs) > 0 {
+		disallowed, globErr := findDisallowedRefUpdates(cmds, meta.RefGlobs)
+		if globErr != nil {
+			if !reportStatus {
+				return status.Errorf(codes.PermissionDenied, "node: invalid token ref_globs: %v", globErr)
+			}
+			reason := "invalid token ref_globs"
+			return h.sendAllRejected(stream, reportStatus, useSideBand, "unpack ok", cmds, reason, []string{"remote: " + reason + "\n"})
+		}
+		if len(disallowed) > 0 {
+			if !reportStatus {
+				return status.Error(codes.PermissionDenied, "node: ref update not permitted by token ref_globs")
+			}
+			statuses := make([]refStatus, 0, len(cmds))
+			for _, c := range cmds {
+				if disallowed[c.RefName] {
+					statuses = append(statuses, refStatus{RefName: c.RefName, Err: "ref update not permitted by token ref_globs"})
+				} else {
+					statuses = append(statuses, refStatus{RefName: c.RefName, Err: "atomic push failed"})
+				}
+			}
+			return h.sendStatusAndFinish(stream, reportStatus, useSideBand, "unpack ok", statuses, []string{"remote: ref update not permitted by token ref_globs\n"})
+		}
+	}
+
 	// 1. Fail-closed regional write-lease check before accepting writes.
 	if err := h.leaseRefresher.CheckWriteAllowed(); err != nil {
 		return status.Errorf(codes.FailedPrecondition, "node: regional write lease unavailable: %v", err)

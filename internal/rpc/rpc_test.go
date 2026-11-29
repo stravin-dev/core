@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -75,6 +76,8 @@ func TestMetadataRoundTrip(t *testing.T) {
 		Operation:   rpc.OpUploadPack,
 		TraceParent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
 		GitProtocol: "version=2:object-format=sha256",
+		CommitOID:   "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+		RefGlobs:    []string{"refs/heads/feature/*", "refs/tags/v*"},
 	}
 
 	outCtx, err := rpc.InjectMetadata(context.Background(), meta)
@@ -92,8 +95,35 @@ func TestMetadataRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExtractMetadata: %v", err)
 	}
-	if got != meta {
+	if !reflect.DeepEqual(got, meta) {
 		t.Fatalf("got %+v, want %+v", got, meta)
+	}
+}
+
+func TestInjectMetadataOverwritesUntrustedHeaders(t *testing.T) {
+	poisonedCtx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs(
+		rpc.HeaderTenantID, "evil-tenant",
+		rpc.HeaderCommitOID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		rpc.HeaderRefGlob, "refs/heads/**",
+	))
+
+	cleanMeta := rpc.RequestMeta{
+		TenantID:  "acme",
+		RepoID:    "core",
+		Operation: rpc.OpReceivePack,
+		RefGlobs:  []string{"refs/heads/feature/*"},
+	}
+	outCtx, err := rpc.InjectMetadata(poisonedCtx, cleanMeta)
+	if err != nil {
+		t.Fatalf("InjectMetadata: %v", err)
+	}
+	md, _ := metadata.FromOutgoingContext(outCtx)
+	got, err := rpc.ExtractMetadata(metadata.NewIncomingContext(context.Background(), md))
+	if err != nil {
+		t.Fatalf("ExtractMetadata: %v", err)
+	}
+	if !reflect.DeepEqual(got, cleanMeta) {
+		t.Fatalf("got %+v, want %+v (untrusted metadata leaked)", got, cleanMeta)
 	}
 }
 
@@ -105,6 +135,9 @@ func TestMetadataValidationRejectsInvalid(t *testing.T) {
 		{TenantID: "acme", RepoID: "core", Operation: rpc.OpReceivePack, TraceParent: "bad\nheader"},
 		{TenantID: "acme", RepoID: "core", Operation: rpc.OpUploadPack, GitProtocol: "version=2\nLD_PRELOAD=1"},
 		{TenantID: "acme", RepoID: "core", Operation: rpc.OpUploadPack, GitProtocol: "unknown=token"},
+		{TenantID: "acme", RepoID: "core", Operation: rpc.OpUploadPack, CommitOID: "not-a-hex-oid"},
+		{TenantID: "acme", RepoID: "core", Operation: rpc.OpReceivePack, RefGlobs: []string{""}},
+		{TenantID: "acme", RepoID: "core", Operation: rpc.OpReceivePack, RefGlobs: []string{"refs/heads/bad\nline"}},
 	}
 	for _, meta := range bad {
 		if _, err := rpc.InjectMetadata(context.Background(), meta); err == nil {
@@ -219,7 +252,7 @@ func TestGitWireBidirectionalStream(t *testing.T) {
 	if got, want := received.String(), "ack:001epack-part-1-part-2"; got != want {
 		t.Fatalf("received = %q, want %q", got, want)
 	}
-	if handler.gotMeta != wantMeta {
+	if !reflect.DeepEqual(handler.gotMeta, wantMeta) {
 		t.Fatalf("server meta = %+v, want %+v", handler.gotMeta, wantMeta)
 	}
 }
