@@ -62,6 +62,7 @@ func (c *PureGoThinCompleter) CompleteWithAlgorithm(ctx context.Context, thinPac
 type trackingBaseResolver struct {
 	inner    BaseResolver
 	algo     HashAlgorithm
+	budget   *uncompressedBudget
 	seen     map[OID]struct{}
 	appended []Object
 }
@@ -78,6 +79,11 @@ func (t *trackingBaseResolver) ResolveBase(oid OID) (ObjectType, []byte, error) 
 		return 0, nil, fmt.Errorf("base %s checksum mismatch: %w", oid, ErrChecksumMismatch)
 	}
 	if _, ok := t.seen[oid]; !ok {
+		if t.budget != nil {
+			if err := t.budget.charge(int64(len(data))); err != nil {
+				return 0, nil, err
+			}
+		}
 		t.seen[oid] = struct{}{}
 		t.appended = append(t.appended, Object{
 			OID:  oid,
@@ -108,18 +114,20 @@ func CompleteThinPackWithAlgorithm(thinPack []byte, resolver BaseResolver, limit
 		return nil, err
 	}
 
+	budget := &uncompressedBudget{max: limits.MaxTotalUncompressed}
 	var tracker *trackingBaseResolver
 	var activeResolver BaseResolver
 	if resolver != nil {
 		tracker = &trackingBaseResolver{
-			inner: resolver,
-			algo:  algo,
-			seen:  make(map[OID]struct{}),
+			inner:  resolver,
+			algo:   algo,
+			budget: budget,
+			seen:   make(map[OID]struct{}),
 		}
 		activeResolver = tracker
 	}
 
-	if _, err := resolveEntries(rawEntries, checksum, limits, algo, activeResolver); err != nil {
+	if _, err := resolveEntries(rawEntries, checksum, limits, algo, activeResolver, budget); err != nil {
 		return nil, err
 	}
 
