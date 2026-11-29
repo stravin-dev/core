@@ -18,6 +18,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"stravin.dev/core/internal/rpc"
 	"stravin.dev/core/internal/tenant"
 )
 
@@ -235,6 +236,14 @@ func (a *JWKSAuthenticator) AuthenticateSSHKey(ctx context.Context, key ssh.Publ
 		return Principal{}, ErrUnauthorized
 	}
 	return a.sshFallback.AuthenticateSSHKey(ctx, key)
+}
+
+// AuthorizeSSHRepo delegates per-repo SSH authorization to SSHFallback when it implements SSHRepoAuthorizer.
+func (a *JWKSAuthenticator) AuthorizeSSHRepo(ctx context.Context, principal Principal, repoPath string, op rpc.Operation) error {
+	if authorizer, ok := a.sshFallback.(SSHRepoAuthorizer); ok {
+		return authorizer.AuthorizeSSHRepo(ctx, principal, repoPath, op)
+	}
+	return ErrForbidden
 }
 
 func (a *JWKSAuthenticator) validateClaims(c jwtClaims) (Principal, error) {

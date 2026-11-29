@@ -39,14 +39,15 @@ var (
 // Principal represents an authenticated caller bound to a specific tenant and optional
 // repository/operation scopes minted by stravin-auth.
 type Principal struct {
-	ActorID   string
-	TenantID  tenant.TenantID
-	JTI       string
-	RepoID    tenant.RepoID
-	CommitOID string
-	RefGlobs  []string
-	Scopes    []string
-	RevEpoch  int64
+	ActorID     string
+	TenantID    tenant.TenantID
+	JTI         string
+	RepoID      tenant.RepoID
+	CommitOID   string
+	RefGlobs    []string
+	Scopes      []string
+	RevEpoch    int64
+	DynamicRBAC bool
 }
 
 // HasScope reports whether the principal carries the exact scope string.
@@ -120,6 +121,11 @@ func AuthorizeRepoOperation(p Principal, repo tenant.RepoKey, op rpc.Operation) 
 type Authenticator interface {
 	AuthenticateToken(ctx context.Context, token string) (Principal, error)
 	AuthenticateSSHKey(ctx context.Context, key ssh.PublicKey) (Principal, error)
+}
+
+// SSHRepoAuthorizer enforces per-repository authorization for SSH Git operations.
+type SSHRepoAuthorizer interface {
+	AuthorizeSSHRepo(ctx context.Context, principal Principal, repoPath string, op rpc.Operation) error
 }
 
 // TokenEntry binds a static secret token to a Principal.
