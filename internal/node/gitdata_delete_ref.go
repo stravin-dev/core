@@ -19,7 +19,7 @@ import (
 	"stravin.dev/core/internal/tenant"
 )
 
-// DeleteRef atomically deletes a branch ref via Ref-CAS and updates the local
+// DeleteRef atomically deletes a branch or tag ref via Ref-CAS and updates the local
 // materializer ref cache so ListRefs and git fetch immediately observe the deletion.
 func (s *GitDataServer) DeleteRef(ctx context.Context, req *rpc.DeleteRefRequest) (*rpc.DeleteRefResponse, error) {
 	start := time.Now()
@@ -142,7 +142,7 @@ func findRefOID(refs []ddb.RefState, refName string) (string, bool) {
 }
 
 func normalizeAndValidateDeleteRefRequest(req *rpc.DeleteRefRequest) (refName, expectedOID string, err error) {
-	refName, err = normalizeBranchRef("ref_name", req.RefName)
+	refName, err = normalizeDeletableRef("ref_name", req.RefName)
 	if err != nil {
 		return "", "", err
 	}
@@ -153,15 +153,15 @@ func normalizeAndValidateDeleteRefRequest(req *rpc.DeleteRefRequest) (refName, e
 	return refName, expectedOID, nil
 }
 
-func normalizeBranchRef(field, raw string) (string, error) {
+func normalizeDeletableRef(field, raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > maxInitRepoBranchBytes || strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "/") || strings.HasSuffix(trimmed, "/") {
 		return "", fmt.Errorf("invalid %s %q", field, raw)
 	}
 	fullRef := trimmed
 	if strings.HasPrefix(fullRef, "refs/") {
-		if !strings.HasPrefix(fullRef, "refs/heads/") {
-			return "", fmt.Errorf("invalid %s %q: only refs/heads/* branches can be deleted", field, raw)
+		if !strings.HasPrefix(fullRef, "refs/heads/") && !strings.HasPrefix(fullRef, "refs/tags/") {
+			return "", fmt.Errorf("invalid %s %q: only refs/heads/* and refs/tags/* refs can be deleted", field, raw)
 		}
 	} else {
 		if fullRef == "HEAD" {
@@ -169,7 +169,7 @@ func normalizeBranchRef(field, raw string) (string, error) {
 		}
 		fullRef = "refs/heads/" + fullRef
 	}
-	if fullRef == "refs/heads/HEAD" || !isSafeRefName(fullRef) {
+	if fullRef == "refs/heads/HEAD" || fullRef == "refs/tags/HEAD" || !isSafeRefName(fullRef) {
 		return "", fmt.Errorf("invalid %s %q", field, raw)
 	}
 	return fullRef, nil
