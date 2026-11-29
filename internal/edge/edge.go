@@ -32,6 +32,7 @@ type ServerConfig struct {
 	Probes                   *health.Registry
 	HostKey                  ssh.Signer
 	Authenticator            Authenticator
+	SSHRepoAuthorizer        SSHRepoAuthorizer
 	Limiter                  Limiter
 	Resolver                 *Resolver
 	RouteResolver            RouteResolver
@@ -93,6 +94,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	sshServer.SetRouteResolver(cfg.RouteResolver)
 	sshServer.SetMaxOrgDepth(cfg.MaxOrgDepth)
+	if cfg.SSHRepoAuthorizer != nil {
+		sshServer.SetSSHRepoAuthorizer(cfg.SSHRepoAuthorizer)
+	}
 
 	probes := cfg.Probes
 	if probes == nil {

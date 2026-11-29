@@ -174,6 +174,18 @@ func loadAuthenticatorFromEnv(ctx context.Context, logger *slog.Logger) (edge.Au
 		keys = append(keys, parsed...)
 	}
 
+	var remoteSSHAuth edge.Authenticator
+	if authURL := strings.TrimSpace(os.Getenv("STRAVIN_AUTH_URL")); authURL != "" {
+		var err error
+		remoteSSHAuth, err = edge.NewAuthServiceSSHAuthenticator(edge.AuthServiceSSHConfig{
+			BaseURL:  authURL,
+			TenantID: envOrDefault("STRAVIN_AUTH_TENANT_ID", "default"),
+		})
+		if err != nil {
+			return nil, func() {}, err
+		}
+	}
+
 	authMode := strings.ToLower(strings.TrimSpace(os.Getenv("STRAVIN_AUTH_MODE")))
 	jwksURL := strings.TrimSpace(os.Getenv("STRAVIN_AUTH_JWKS_URL"))
 	jwksStatic := strings.TrimSpace(os.Getenv("STRAVIN_AUTH_JWKS_STATIC"))
@@ -205,6 +217,13 @@ func loadAuthenticatorFromEnv(ctx context.Context, logger *slog.Logger) (edge.Au
 		staticAuth, err := edge.NewStaticAuthenticator(tokens, keys)
 		if err != nil {
 			return nil, func() {}, err
+		}
+		if remoteSSHAuth != nil {
+			sshAuths := []edge.Authenticator{remoteSSHAuth}
+			if len(keys) > 0 {
+				sshAuths = []edge.Authenticator{staticAuth, remoteSSHAuth}
+			}
+			return edge.NewCompositeAuthenticator(staticAuth, sshAuths...), func() {}, nil
 		}
 		return staticAuth, func() {}, nil
 
@@ -247,13 +266,24 @@ func loadAuthenticatorFromEnv(ctx context.Context, logger *slog.Logger) (edge.Au
 			closers = append(closers, func() { _ = vc.Close() })
 		}
 
-		var sshFallback edge.Authenticator
+		var sshAuths []edge.Authenticator
 		if len(keys) > 0 {
-			sshFallback, err = edge.NewStaticAuthenticator(nil, keys)
+			staticSSH, err := edge.NewStaticAuthenticator(nil, keys)
 			if err != nil {
 				cleanup()
 				return nil, func() {}, err
 			}
+			sshAuths = append(sshAuths, staticSSH)
+		}
+		if remoteSSHAuth != nil {
+			sshAuths = append(sshAuths, remoteSSHAuth)
+		}
+		var sshFallback edge.Authenticator
+		switch len(sshAuths) {
+		case 1:
+			sshFallback = sshAuths[0]
+		case 2:
+			sshFallback = edge.NewCompositeAuthenticator(nil, sshAuths...)
 		}
 
 		jwksAuth, err := edge.NewJWKSAuthenticator(edge.JWKSAuthenticatorConfig{

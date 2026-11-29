@@ -25,6 +25,7 @@ import (
 const (
 	sshExtTenantID               = "tenant_id"
 	sshExtActorID                = "actor_id"
+	sshExtDynamicRBAC            = "dynamic_rbac"
 	defaultSSHHandshakeTimeout   = 10 * time.Second
 	defaultSSHExecIdleTimeout    = 15 * time.Second
 	defaultSSHMaxConns           = 1024
@@ -128,6 +129,7 @@ func ParseSSHExecCommandPath(cmd string, maxOrgDepth int) (rpc.Operation, Parsed
 type SSHServer struct {
 	sshCfg        *ssh.ServerConfig
 	auth          Authenticator
+	sshAuthorizer SSHRepoAuthorizer
 	limiter       Limiter
 	resolver      *Resolver
 	routeResolver RouteResolver
@@ -190,8 +192,13 @@ func NewSSHServer(
 	}
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
+	var sshAuthorizer SSHRepoAuthorizer
+	if a, ok := auth.(SSHRepoAuthorizer); ok {
+		sshAuthorizer = a
+	}
 	s := &SSHServer{
 		auth:               auth,
+		sshAuthorizer:      sshAuthorizer,
 		limiter:            limiter,
 		resolver:           resolver,
 		maxOrgDepth:        DefaultMaxOrgDepth,
@@ -214,11 +221,15 @@ func NewSSHServer(
 			if err != nil {
 				return nil, ErrUnauthorized
 			}
+			exts := map[string]string{
+				sshExtTenantID: string(principal.TenantID),
+				sshExtActorID:  principal.ActorID,
+			}
+			if principal.DynamicRBAC {
+				exts[sshExtDynamicRBAC] = "1"
+			}
 			return &ssh.Permissions{
-				Extensions: map[string]string{
-					sshExtTenantID: string(principal.TenantID),
-					sshExtActorID:  principal.ActorID,
-				},
+				Extensions: exts,
 			}, nil
 		},
 	}
@@ -231,6 +242,11 @@ func NewSSHServer(
 // organization Git SSH paths.
 func (s *SSHServer) SetRouteResolver(r RouteResolver) {
 	s.routeResolver = r
+}
+
+// SetSSHRepoAuthorizer attaches an explicit SSHRepoAuthorizer for per-repository RBAC checks.
+func (s *SSHServer) SetSSHRepoAuthorizer(a SSHRepoAuthorizer) {
+	s.sshAuthorizer = a
 }
 
 // SetMaxOrgDepth overrides the maximum organization segment depth allowed in
@@ -504,6 +520,14 @@ func (s *SSHServer) executeGitCommand(connCtx context.Context, principal Princip
 		return 1
 	}
 
+	if principal.DynamicRBAC {
+		if s.sshAuthorizer == nil || s.sshAuthorizer.AuthorizeSSHRepo(ctx, principal, parsedPath.FullPath, op) != nil {
+			s.metrics.RecordRequest(ctx, "ssh", metricOp, "error", "not_found", time.Since(start))
+			_, _ = io.WriteString(ch.Stderr(), "fatal: repository not found\n")
+			return 1
+		}
+	}
+
 	if s.limiter != nil {
 		if err := s.limiter.AllowRequest(ctx, repoKey.TenantID); err != nil {
 			s.metrics.RecordRequest(ctx, "ssh", metricOp, "error", "rate_limited", time.Since(start))
@@ -605,8 +629,9 @@ func principalFromSSHPerms(perms *ssh.Permissions) Principal {
 		return Principal{}
 	}
 	return Principal{
-		TenantID: tenant.TenantID(perms.Extensions[sshExtTenantID]),
-		ActorID:  perms.Extensions[sshExtActorID],
+		TenantID:    tenant.TenantID(perms.Extensions[sshExtTenantID]),
+		ActorID:     perms.Extensions[sshExtActorID],
+		DynamicRBAC: perms.Extensions[sshExtDynamicRBAC] == "1",
 	}
 }
 
