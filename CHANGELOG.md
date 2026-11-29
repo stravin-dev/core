@@ -1,3 +1,11 @@
+## [1.19.2](https://github.com/stravin-dev/core/compare/v1.19.1...v1.19.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **edge:** enforce SSH scopes/authz, KMS-encrypt S3PackCache, and close HTTP 403/404 oracle ([67f9c0a](https://github.com/stravin-dev/core/commit/67f9c0a02d295176b3acdce1934e3cc78db450b2))
+* **edge:** harden SSH scopes/authz, KMS-encrypt S3PackCache, and close HTTP 403/404 oracle ([#212](https://github.com/stravin-dev/core/issues/212)) ([c0592d6](https://github.com/stravin-dev/core/commit/c0592d658f854f84be92b2ebb597616f7209891c))
+
 ## [1.19.1](https://github.com/stravin-dev/core/compare/v1.19.0...v1.19.1) (2026-11-29)
 
 
