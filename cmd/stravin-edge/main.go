@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 
+	"stravin.dev/core/internal/crypto"
 	"stravin.dev/core/internal/edge"
 	"stravin.dev/core/internal/lease"
 	"stravin.dev/core/internal/rpc"
@@ -308,6 +309,7 @@ func loadAuthenticatorFromEnv(ctx context.Context, logger *slog.Logger) (edge.Au
 
 func initPackCacheFromEnv(awsCfg aws.Config, metrics *edge.Metrics, logger *slog.Logger) (*edge.PackCacheCoordinator, func(), error) {
 	valkeyAddr := strings.TrimSpace(os.Getenv("STRAVIN_PACK_CACHE_VALKEY_ADDR"))
+	s3Enabled := envBoolOrDefault("STRAVIN_PACK_CACHE_S3_ENABLED", false)
 	s3Bucket := strings.TrimSpace(os.Getenv("STRAVIN_S3_BUCKET"))
 	ttl := envDurationOrDefault("STRAVIN_PACK_CACHE_TTL", edge.DefaultPackCacheTTL)
 	valkeyMaxBytes := envIntOrDefault("STRAVIN_PACK_CACHE_VALKEY_MAX_ENTRY_BYTES", edge.DefaultPackCacheValkeyMaxEntryBytes)
@@ -330,13 +332,27 @@ func initPackCacheFromEnv(awsCfg aws.Config, metrics *edge.Metrics, logger *slog
 		valkeyTier = vc
 		closers = append(closers, func() { _ = vc.Close() })
 	}
-	if s3Bucket != "" && s3MaxBytes > 0 {
-		s3Client := s3.NewAWSClient(awsCfg, strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL")), s3.ForcePathStyleFromEnv())
+	if s3Enabled && s3Bucket != "" && s3MaxBytes > 0 {
+		endpoint := strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL"))
+		var packCipher crypto.EnvelopeCipher
+		if kmsKeyID := s3.KMSKeyIDFromEnv(); kmsKeyID != "" {
+			kmsClient := crypto.NewKMSClient(awsCfg, endpoint)
+			c, err := crypto.NewKMSEnvelopeCipher(kmsClient, kmsKeyID)
+			if err != nil {
+				for _, fn := range closers {
+					fn()
+				}
+				return nil, func() {}, fmt.Errorf("init s3 pack cache kms cipher: %w", err)
+			}
+			packCipher = c
+		}
+		s3Client := s3.NewAWSClient(awsCfg, endpoint, s3.ForcePathStyleFromEnv())
 		sc, err := edge.NewS3PackCache(edge.S3PackCacheConfig{
 			Client:        s3Client,
 			Bucket:        s3Bucket,
 			MaxEntryBytes: s3MaxBytes,
 			TTL:           ttl,
+			Cipher:        packCipher,
 			Metrics:       metrics,
 		})
 		if err != nil {
@@ -471,6 +487,15 @@ func envInt64OrDefault(key string, fallback int64) int64 {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
 			return n
+		}
+	}
+	return fallback
+}
+
+func envBoolOrDefault(key string, fallback bool) bool {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			return b
 		}
 	}
 	return fallback

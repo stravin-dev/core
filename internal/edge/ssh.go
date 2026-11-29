@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +26,10 @@ import (
 const (
 	sshExtTenantID               = "tenant_id"
 	sshExtActorID                = "actor_id"
+	sshExtRepoID                 = "repo_id"
+	sshExtCommitOID              = "commit_oid"
+	sshExtScopes                 = "scopes"
+	sshExtRefGlobs               = "ref_globs"
 	sshExtDynamicRBAC            = "dynamic_rbac"
 	defaultSSHHandshakeTimeout   = 10 * time.Second
 	defaultSSHExecIdleTimeout    = 15 * time.Second
@@ -221,12 +226,9 @@ func NewSSHServer(
 			if err != nil {
 				return nil, ErrUnauthorized
 			}
-			exts := map[string]string{
-				sshExtTenantID: string(principal.TenantID),
-				sshExtActorID:  principal.ActorID,
-			}
-			if principal.DynamicRBAC {
-				exts[sshExtDynamicRBAC] = "1"
+			exts, err := sshExtensionsFromPrincipal(principal)
+			if err != nil {
+				return nil, ErrUnauthorized
 			}
 			return &ssh.Permissions{
 				Extensions: exts,
@@ -402,7 +404,10 @@ func (s *SSHServer) handleConn(rawConn net.Conn) {
 	}()
 	go ssh.DiscardRequests(reqs)
 
-	principal := principalFromSSHPerms(serverConn.Permissions)
+	principal, err := principalFromSSHPerms(serverConn.Permissions)
+	if err != nil {
+		return
+	}
 	sessSem := make(chan struct{}, s.maxSessionsPerConn)
 
 	for newChan := range chans {
@@ -520,6 +525,17 @@ func (s *SSHServer) executeGitCommand(connCtx context.Context, principal Princip
 		return 1
 	}
 
+	if err := AuthorizeRepoOperation(principal, repoKey, op); err != nil {
+		if op == rpc.OpReceivePack && AuthorizeRepoOperation(principal, repoKey, rpc.OpUploadPack) == nil {
+			s.metrics.RecordRequest(ctx, "ssh", metricOp, "error", "forbidden", time.Since(start))
+			_, _ = io.WriteString(ch.Stderr(), "fatal: permission denied\n")
+			return 1
+		}
+		s.metrics.RecordRequest(ctx, "ssh", metricOp, "error", "not_found", time.Since(start))
+		_, _ = io.WriteString(ch.Stderr(), "fatal: repository not found\n")
+		return 1
+	}
+
 	if principal.DynamicRBAC {
 		if s.sshAuthorizer == nil || s.sshAuthorizer.AuthorizeSSHRepo(ctx, principal, parsedPath.FullPath, op) != nil {
 			s.metrics.RecordRequest(ctx, "ssh", metricOp, "error", "not_found", time.Since(start))
@@ -624,15 +640,59 @@ func (s *SSHServer) writeSSHResolveError(ctx context.Context, ch ssh.Channel, me
 	}
 }
 
-func principalFromSSHPerms(perms *ssh.Permissions) Principal {
-	if perms == nil || perms.Extensions == nil {
-		return Principal{}
+func sshExtensionsFromPrincipal(p Principal) (map[string]string, error) {
+	exts := map[string]string{
+		sshExtTenantID: string(p.TenantID),
+		sshExtActorID:  p.ActorID,
 	}
-	return Principal{
+	if p.RepoID != "" {
+		exts[sshExtRepoID] = string(p.RepoID)
+	}
+	if p.CommitOID != "" {
+		exts[sshExtCommitOID] = p.CommitOID
+	}
+	if len(p.Scopes) > 0 {
+		raw, err := json.Marshal(p.Scopes)
+		if err != nil {
+			return nil, err
+		}
+		exts[sshExtScopes] = string(raw)
+	}
+	if len(p.RefGlobs) > 0 {
+		raw, err := json.Marshal(p.RefGlobs)
+		if err != nil {
+			return nil, err
+		}
+		exts[sshExtRefGlobs] = string(raw)
+	}
+	if p.DynamicRBAC {
+		exts[sshExtDynamicRBAC] = "1"
+	}
+	return exts, nil
+}
+
+func principalFromSSHPerms(perms *ssh.Permissions) (Principal, error) {
+	if perms == nil || perms.Extensions == nil {
+		return Principal{}, nil
+	}
+	p := Principal{
 		TenantID:    tenant.TenantID(perms.Extensions[sshExtTenantID]),
 		ActorID:     perms.Extensions[sshExtActorID],
+		RepoID:      tenant.RepoID(perms.Extensions[sshExtRepoID]),
+		CommitOID:   perms.Extensions[sshExtCommitOID],
 		DynamicRBAC: perms.Extensions[sshExtDynamicRBAC] == "1",
 	}
+	if raw := perms.Extensions[sshExtScopes]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), &p.Scopes); err != nil {
+			return Principal{}, fmt.Errorf("edge: invalid ssh scopes extension: %w", err)
+		}
+	}
+	if raw := perms.Extensions[sshExtRefGlobs]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), &p.RefGlobs); err != nil {
+			return Principal{}, fmt.Errorf("edge: invalid ssh ref_globs extension: %w", err)
+		}
+	}
+	return p, nil
 }
 
 func decodeSSHEnvPayload(payload []byte) (string, string, error) {

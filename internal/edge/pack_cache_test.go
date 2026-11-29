@@ -281,12 +281,13 @@ type fakeS3Obj struct {
 }
 
 type fakePackCacheS3API struct {
-	mu       sync.Mutex
-	objects  map[string]fakeS3Obj
-	now      func() time.Time
-	putCalls atomic.Int32
-	getCalls atomic.Int32
-	failAll  bool
+	mu          sync.Mutex
+	objects     map[string]fakeS3Obj
+	now         func() time.Time
+	putCalls    atomic.Int32
+	getCalls    atomic.Int32
+	deleteCalls atomic.Int32
+	failAll     bool
 }
 
 var _ s3.API = (*fakePackCacheS3API)(nil)
@@ -338,8 +339,15 @@ func (f *fakePackCacheS3API) HeadObject(context.Context, *awss3.HeadObjectInput,
 	return nil, errors.New("not implemented")
 }
 
-func (f *fakePackCacheS3API) DeleteObject(context.Context, *awss3.DeleteObjectInput, ...func(*awss3.Options)) (*awss3.DeleteObjectOutput, error) {
-	return nil, errors.New("not implemented")
+func (f *fakePackCacheS3API) DeleteObject(_ context.Context, params *awss3.DeleteObjectInput, _ ...func(*awss3.Options)) (*awss3.DeleteObjectOutput, error) {
+	f.deleteCalls.Add(1)
+	if f.failAll {
+		return nil, errors.New("s3 unavailable")
+	}
+	f.mu.Lock()
+	delete(f.objects, aws.ToString(params.Key))
+	f.mu.Unlock()
+	return &awss3.DeleteObjectOutput{}, nil
 }
 
 func (f *fakePackCacheS3API) ListObjectsV2(context.Context, *awss3.ListObjectsV2Input, ...func(*awss3.Options)) (*awss3.ListObjectsV2Output, error) {
