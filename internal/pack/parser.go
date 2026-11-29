@@ -128,7 +128,7 @@ func Parse(r io.Reader, opts ParseOptions) (*ParsedPack, error) {
 	if err != nil {
 		return nil, err
 	}
-	return resolveEntries(rawEntries, packChecksum, limits, algo, opts.BaseResolver)
+	return resolveEntries(rawEntries, packChecksum, limits, algo, opts.BaseResolver, nil)
 }
 
 func parseRawEntries(r io.Reader, limits Limits, algo HashAlgorithm) ([]rawParsedEntry, OID, error) {
@@ -303,8 +303,24 @@ func readZlibPayload(sr *packStreamReader, declaredSz, maxObjSz int64) ([]byte, 
 	return data, nil
 }
 
-func resolveEntries(raw []rawParsedEntry, checksum OID, limits Limits, algo HashAlgorithm, resolver BaseResolver) (*ParsedPack, error) {
+type uncompressedBudget struct {
+	used int64
+	max  int64
+}
+
+func (b *uncompressedBudget) charge(n int64) error {
+	if n < 0 || n > b.max-b.used {
+		return fmt.Errorf("expanded pack bytes exceed max %d: %w", b.max, ErrLimitExceeded)
+	}
+	b.used += n
+	return nil
+}
+
+func resolveEntries(raw []rawParsedEntry, checksum OID, limits Limits, algo HashAlgorithm, resolver BaseResolver, budget *uncompressedBudget) (*ParsedPack, error) {
 	algo = DefaultHashAlgorithm(algo)
+	if budget == nil {
+		budget = &uncompressedBudget{max: limits.MaxTotalUncompressed}
+	}
 	n := len(raw)
 	entries := make([]Entry, n)
 	objects := make(map[OID]*Object, n)
@@ -312,12 +328,13 @@ func resolveEntries(raw []rawParsedEntry, checksum OID, limits Limits, algo Hash
 	depth := make([]int, n)
 	offsetIndex := make(map[uint64]int, n)
 
-	var totalExpanded int64
-
 	// Pass 1: register all offsets and materialize all non-delta base entries.
 	for i := range raw {
 		offsetIndex[raw[i].offset] = i
 		if raw[i].typ.IsBase() {
+			if err := budget.charge(int64(len(raw[i].payload))); err != nil {
+				return nil, err
+			}
 			oid := ComputeOIDWith(algo, raw[i].typ, raw[i].payload)
 			obj := &Object{OID: oid, Type: raw[i].typ, Data: raw[i].payload}
 			objects[oid] = obj
@@ -329,7 +346,6 @@ func resolveEntries(raw []rawParsedEntry, checksum OID, limits Limits, algo Hash
 				CRC32:  raw[i].crc32,
 			}
 			resolved[i] = true
-			totalExpanded += int64(len(raw[i].payload))
 		}
 	}
 
@@ -372,7 +388,7 @@ func resolveEntries(raw []rawParsedEntry, checksum OID, limits Limits, algo Hash
 				} else if resolver != nil {
 					bType, bData, err := resolver.ResolveBase(re.baseOID)
 					if err != nil {
-						if errors.Is(err, ErrChecksumMismatch) || errors.Is(err, ErrInvalidObjectType) {
+						if errors.Is(err, ErrChecksumMismatch) || errors.Is(err, ErrInvalidObjectType) || errors.Is(err, ErrLimitExceeded) {
 							return nil, fmt.Errorf("resolve external base %s: %w", re.baseOID, err)
 						}
 						return nil, fmt.Errorf("resolve external base %s (%w): %w", re.baseOID, err, ErrMissingBase)
@@ -399,9 +415,8 @@ func resolveEntries(raw []rawParsedEntry, checksum OID, limits Limits, algo Hash
 			if err != nil {
 				return nil, fmt.Errorf("apply delta at offset %d: %w", re.offset, err)
 			}
-			totalExpanded += int64(len(target))
-			if totalExpanded > limits.MaxTotalUncompressed {
-				return nil, fmt.Errorf("expanded pack bytes %d > max %d: %w", totalExpanded, limits.MaxTotalUncompressed, ErrLimitExceeded)
+			if err := budget.charge(int64(len(target))); err != nil {
+				return nil, err
 			}
 
 			oid := ComputeOIDWith(algo, baseObj.Type, target)
