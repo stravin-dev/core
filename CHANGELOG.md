@@ -1,3 +1,11 @@
+# [1.19.0](https://github.com/stravin-dev/core/compare/v1.18.0...v1.19.0) (2026-11-29)
+
+
+### Features
+
+* **edge:** dynamic SSH key resolution & per-repo RBAC via stravin-auth ([#206](https://github.com/stravin-dev/core/issues/206)) ([af946cd](https://github.com/stravin-dev/core/commit/af946cd1249d73988858cad84a9b3e29b4a347ed))
+* **edge:** wire dynamic SSH key auth and per-repo RBAC via stravin-auth ([8bb024c](https://github.com/stravin-dev/core/commit/8bb024c9c3c99842e72d06de3d2188974bb67bfd))
+
 # [1.18.0](https://github.com/stravin-dev/core/compare/v1.17.0...v1.18.0) (2026-11-29)
 
 
