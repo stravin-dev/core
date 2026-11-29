@@ -144,6 +144,25 @@ func (h *fakeGitDataHandler) InitRepo(ctx context.Context, req *rpc.InitRepoRequ
 	}, nil
 }
 
+func (h *fakeGitDataHandler) MergeRefs(ctx context.Context, req *rpc.MergeRefsRequest) (*rpc.MergeRefsResponse, error) {
+	rk, err := tenant.RequireRepoKey(ctx)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	h.gotRepoKey = rk
+	strategy := req.Strategy
+	if strategy == "" {
+		strategy = "merge"
+	}
+	return &rpc.MergeRefsResponse{
+		MergeCommitOID:  "1212121212121212121212121212121212121212",
+		BaseRef:         req.BaseRef,
+		PreviousBaseOID: "1111111111111111111111111111111111111111",
+		HeadOID:         "2222222222222222222222222222222222222222",
+		Strategy:        strategy,
+	}, nil
+}
+
 func startGitDataTestServer(t *testing.T, handler rpc.GitDataHandler, opts ...grpc.ServerOption) (rpc.GitDataClient, *grpc.ClientConn) {
 	t.Helper()
 	lis := bufconn.Listen(1024 * 1024)
@@ -272,6 +291,23 @@ func TestGitDataRoundTrip(t *testing.T) {
 	if initResp.DefaultBranch != "main" || initResp.CommitOID == "" || initResp.TreeOID == "" {
 		t.Fatalf("unexpected init repo response: %+v", initResp)
 	}
+
+	mergeResp, err := client.MergeRefs(ctx, &rpc.MergeRefsRequest{
+		TenantID:      "acme",
+		RepoID:        "core",
+		BaseRef:       "refs/heads/main",
+		HeadRef:       "refs/heads/feat",
+		Strategy:      "merge",
+		AuthorName:    "Stravin",
+		AuthorEmail:   "noreply@stravin.dev",
+		CommitMessage: "Merge feat into main",
+	})
+	if err != nil {
+		t.Fatalf("MergeRefs: %v", err)
+	}
+	if mergeResp.MergeCommitOID == "" || mergeResp.BaseRef != "refs/heads/main" || mergeResp.Strategy != "merge" {
+		t.Fatalf("unexpected merge refs response: %+v", mergeResp)
+	}
 }
 
 func TestGitDataTenantIsolation(t *testing.T) {
@@ -352,9 +388,12 @@ func TestGitDataTenantIsolation(t *testing.T) {
 		if _, err := client.InitRepo(ctx, &rpc.InitRepoRequest{TenantID: "acme", RepoID: "core"}); status.Code(err) != codes.PermissionDenied {
 			t.Fatalf("InitRepo code = %v (%v), want PermissionDenied", status.Code(err), err)
 		}
+		if _, err := client.MergeRefs(ctx, &rpc.MergeRefsRequest{TenantID: "acme", RepoID: "core"}); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("MergeRefs code = %v (%v), want PermissionDenied", status.Code(err), err)
+		}
 	})
 
-	t.Run("missing metadata rejected on ListRefs, GetCommitLog, and InitRepo", func(t *testing.T) {
+	t.Run("missing metadata rejected on ListRefs, GetCommitLog, InitRepo, and MergeRefs", func(t *testing.T) {
 		refsOut := new(rpc.ListRefsResponse)
 		if err := cc.Invoke(context.Background(), rpc.GitDataListRefsMethod, &rpc.ListRefsRequest{TenantID: "acme", RepoID: "core"}, refsOut, grpc.ForceCodec(rpc.GitDataCodec())); status.Code(err) != codes.InvalidArgument {
 			t.Fatalf("ListRefs without metadata code = %v, want InvalidArgument", status.Code(err))
@@ -366,6 +405,10 @@ func TestGitDataTenantIsolation(t *testing.T) {
 		initOut := new(rpc.InitRepoResponse)
 		if err := cc.Invoke(context.Background(), rpc.GitDataInitRepoMethod, &rpc.InitRepoRequest{TenantID: "acme", RepoID: "core"}, initOut, grpc.ForceCodec(rpc.GitDataCodec())); status.Code(err) != codes.InvalidArgument {
 			t.Fatalf("InitRepo without metadata code = %v, want InvalidArgument", status.Code(err))
+		}
+		mergeOut := new(rpc.MergeRefsResponse)
+		if err := cc.Invoke(context.Background(), rpc.GitDataMergeRefsMethod, &rpc.MergeRefsRequest{TenantID: "acme", RepoID: "core"}, mergeOut, grpc.ForceCodec(rpc.GitDataCodec())); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("MergeRefs without metadata code = %v, want InvalidArgument", status.Code(err))
 		}
 	})
 }

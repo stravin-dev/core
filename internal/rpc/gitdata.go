@@ -30,6 +30,8 @@ const (
 	GitDataGetCommitLogMethod = "/" + GitDataServiceName + "/GetCommitLog"
 	// GitDataInitRepoMethod is the full gRPC method path for InitRepo.
 	GitDataInitRepoMethod = "/" + GitDataServiceName + "/InitRepo"
+	// GitDataMergeRefsMethod is the full gRPC method path for MergeRefs.
+	GitDataMergeRefsMethod = "/" + GitDataServiceName + "/MergeRefs"
 	// GitDataCodecName is the registered gRPC codec name for GitData JSON messages.
 	GitDataCodecName = "stravin-gitdata"
 
@@ -259,6 +261,31 @@ type InitRepoResponse struct {
 	TreeOID       string `json:"tree_oid"`
 }
 
+// MergeRefsRequest requests executing a server-side Git merge of HeadRef into BaseRef
+// and atomically advancing BaseRef (with optional source branch deletion).
+type MergeRefsRequest struct {
+	TenantID           string `json:"tenant_id"`
+	RepoID             string `json:"repo_id"`
+	BaseRef            string `json:"base_ref"`
+	HeadRef            string `json:"head_ref"`
+	ExpectedBaseOID    string `json:"expected_base_oid,omitempty"`
+	ExpectedHeadOID    string `json:"expected_head_oid,omitempty"`
+	Strategy           string `json:"strategy,omitempty"` // "merge" (default), "squash", "rebase"
+	AuthorName         string `json:"author_name,omitempty"`
+	AuthorEmail        string `json:"author_email,omitempty"`
+	CommitMessage      string `json:"commit_message,omitempty"`
+	DeleteSourceBranch bool   `json:"delete_source_branch,omitempty"`
+}
+
+// MergeRefsResponse returns the resulting merge commit OID and ref metadata.
+type MergeRefsResponse struct {
+	MergeCommitOID  string `json:"merge_commit_oid"`
+	BaseRef         string `json:"base_ref"`
+	PreviousBaseOID string `json:"previous_base_oid"`
+	HeadOID         string `json:"head_oid"`
+	Strategy        string `json:"strategy"`
+}
+
 // GitDataBlobStream is the server-side stream for GetBlob responses.
 type GitDataBlobStream interface {
 	Send(*BlobChunk) error
@@ -279,6 +306,7 @@ type GitDataHandler interface {
 	ListRefs(ctx context.Context, req *ListRefsRequest) (*ListRefsResponse, error)
 	GetCommitLog(ctx context.Context, req *GetCommitLogRequest) (*GetCommitLogResponse, error)
 	InitRepo(ctx context.Context, req *InitRepoRequest) (*InitRepoResponse, error)
+	MergeRefs(ctx context.Context, req *MergeRefsRequest) (*MergeRefsResponse, error)
 }
 
 // GitDataClient invokes GitData RPCs on stravin-node.
@@ -289,6 +317,7 @@ type GitDataClient interface {
 	ListRefs(ctx context.Context, req *ListRefsRequest, opts ...grpc.CallOption) (*ListRefsResponse, error)
 	GetCommitLog(ctx context.Context, req *GetCommitLogRequest, opts ...grpc.CallOption) (*GetCommitLogResponse, error)
 	InitRepo(ctx context.Context, req *InitRepoRequest, opts ...grpc.CallOption) (*InitRepoResponse, error)
+	MergeRefs(ctx context.Context, req *MergeRefsRequest, opts ...grpc.CallOption) (*MergeRefsResponse, error)
 }
 
 // InjectGitDataMetadata validates tenantID and repoID and attaches routing headers
@@ -378,6 +407,10 @@ func RegisterGitDataServer(s grpc.ServiceRegistrar, h GitDataHandler) {
 			{
 				MethodName: "InitRepo",
 				Handler:    gitDataInitRepoHandler,
+			},
+			{
+				MethodName: "MergeRefs",
+				Handler:    gitDataMergeRefsHandler,
 			},
 		},
 		Streams: []grpc.StreamDesc{
@@ -502,6 +535,29 @@ func gitDataInitRepoHandler(srv any, ctx context.Context, dec func(any) error, i
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
 		FullMethod: GitDataInitRepoMethod,
+	}
+	return interceptor(ctx, in, info, invoke)
+}
+
+func gitDataMergeRefsHandler(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+	in := new(MergeRefsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	invoke := func(callCtx context.Context, req any) (any, error) {
+		r := req.(*MergeRefsRequest)
+		authedCtx, _, err := AuthorizeGitDataContext(callCtx, r.TenantID, r.RepoID)
+		if err != nil {
+			return nil, err
+		}
+		return srv.(GitDataHandler).MergeRefs(authedCtx, r)
+	}
+	if interceptor == nil {
+		return invoke(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: GitDataMergeRefsMethod,
 	}
 	return interceptor(ctx, in, info, invoke)
 }
@@ -632,6 +688,22 @@ func (c *grpcGitDataClient) InitRepo(ctx context.Context, req *InitRepoRequest, 
 	out := new(InitRepoResponse)
 	callOpts := append([]grpc.CallOption{grpc.ForceCodec(GitDataCodec())}, opts...)
 	if err := c.cc.Invoke(outCtx, GitDataInitRepoMethod, req, out, callOpts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *grpcGitDataClient) MergeRefs(ctx context.Context, req *MergeRefsRequest, opts ...grpc.CallOption) (*MergeRefsResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "rpc: MergeRefs request is nil")
+	}
+	outCtx, err := ensureGitDataOutgoingMetadata(ctx, req.TenantID, req.RepoID)
+	if err != nil {
+		return nil, err
+	}
+	out := new(MergeRefsResponse)
+	callOpts := append([]grpc.CallOption{grpc.ForceCodec(GitDataCodec())}, opts...)
+	if err := c.cc.Invoke(outCtx, GitDataMergeRefsMethod, req, out, callOpts...); err != nil {
 		return nil, err
 	}
 	return out, nil
