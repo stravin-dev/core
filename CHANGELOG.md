@@ -1,3 +1,11 @@
+# [1.24.0](https://github.com/stravin-dev/core/compare/v1.23.0...v1.24.0) (2026-12-06)
+
+
+### Features
+
+* **hooks:** enforce hook chain on all ref-write paths and ancestor_org_ids chain ([d226b5a](https://github.com/stravin-dev/core/commit/d226b5a6fd2f6b52ccd60a2d75f13c37a661d166))
+* **hooks:** enforce hook chain on all ref-write paths and ancestor_org_ids chain ([#232](https://github.com/stravin-dev/core/issues/232)) ([c29de50](https://github.com/stravin-dev/core/commit/c29de50f1021bdbb5f4dded4992567323841690e))
+
 # [1.23.0](https://github.com/stravin-dev/core/compare/v1.22.0...v1.23.0) (2026-12-06)
 
 
