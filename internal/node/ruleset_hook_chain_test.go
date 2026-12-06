@@ -290,3 +290,144 @@ func TestIntegration_ConfigureRulesetPolicyRefreshesActiveNodeAndSkipsWasmOnReje
 		t.Fatalf("custom Wasm engine must not be invoked when native RulesetEvaluator rejects")
 	}
 }
+
+func TestCompositeHookEvaluator_DefaultBranchFromPushContextZeroDDBReads(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	verifier, err := ruleset.NewEnvelopeVerifier(staticNodeKeys{
+		"gate-default-branch-1": {Kid: "gate-default-branch-1", Alg: "EdDSA", PublicKey: pub},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewEnvelopeVerifier: %v", err)
+	}
+
+	stores := newIntegrationPolicyStore()
+	s3Adapter := integrationS3Store{s: stores}
+	adminSvc, err := admin.NewService(stores, s3Adapter, nil, admin.WithPolicyVerifier(verifier))
+	if err != nil {
+		t.Fatalf("admin.NewService: %v", err)
+	}
+
+	repoPolicy := ruleset.PolicyData{
+		SchemaVersion: ruleset.PolicySchemaVersionV1,
+		TenantID:      "acme",
+		ScopeType:     ruleset.ScopeTypeRepo,
+		ScopeID:       "payments",
+		Rulesets: []ruleset.Ruleset{
+			{
+				RulesetID:      "rs-no-delete-default",
+				PolicyVersion:  1,
+				TargetCategory: ruleset.CategoryBranch,
+				Enforcement:    ruleset.EnforcementActive,
+				RefSelector:    ruleset.RefSelector{Include: []string{ruleset.SelectorDefaultBranch}},
+				Rules:          []ruleset.Rule{{RuleID: "r-del", Type: ruleset.RuleDeletion, BypassPolicy: ruleset.BypassPolicyNone}},
+			},
+		},
+	}
+	rawEnv, _, err := ruleset.SignPolicyEnvelopeEd25519(repoPolicy, "gate-default-branch-1", priv)
+	if err != nil {
+		t.Fatalf("SignPolicyEnvelopeEd25519: %v", err)
+	}
+	if _, err := adminSvc.ConfigureRulesetPolicy(context.Background(), admin.ConfigureRulesetPolicyInput{
+		TenantID:       "acme",
+		ScopeType:      ruleset.ScopeTypeRepo,
+		ScopeID:        "payments",
+		PolicyEnvelope: rawEnv,
+	}); err != nil {
+		t.Fatalf("ConfigureRulesetPolicy: %v", err)
+	}
+
+	policyCache, err := ruleset.NewPolicyCache(ruleset.PolicyCacheConfig{
+		Pointers:  NewDDBRulesetPointerAdapter(stores),
+		Documents: NewS3RulesetDocumentAdapter(s3Adapter),
+		Verifier:  verifier,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyCache: %v", err)
+	}
+	eval, err := ruleset.NewEvaluator(ruleset.EvaluatorConfig{Cache: policyCache})
+	if err != nil {
+		t.Fatalf("NewEvaluator: %v", err)
+	}
+
+	var lookupCalls atomic.Int64
+	composite := NewCompositeHookEvaluator(eval, nil, func(_ context.Context, _ tenant.RepoKey) string {
+		lookupCalls.Add(1)
+		return "refs/heads/unexpected-fallback"
+	})
+
+	rk, _ := tenant.NewRepoKey("acme", "payments")
+	meta := ddb.RepoMeta{
+		Repo:          rk,
+		DefaultBranch: "refs/heads/trunk",
+	}
+
+	deleteTrunkCtx := buildWasmPushContextWithOptions(pushContextOptions{
+		Repo:      rk,
+		Meta:      meta,
+		ActorID:   "usr_dev",
+		Operation: wasm.OperationReceivePack,
+		Updates: []ddb.RefUpdate{
+			{RefName: "refs/heads/trunk", OldOID: "1111111111111111111111111111111111111111", NewOID: ddb.ZeroOID},
+		},
+	})
+	deleteMainCtx := buildWasmPushContextWithOptions(pushContextOptions{
+		Repo:      rk,
+		Meta:      meta,
+		ActorID:   "usr_dev",
+		Operation: wasm.OperationReceivePack,
+		Updates: []ddb.RefUpdate{
+			{RefName: "refs/heads/main", OldOID: "1111111111111111111111111111111111111111", NewOID: ddb.ZeroOID},
+		},
+	})
+
+	// Cold call populates the PolicyCache.
+	res, err := composite.EvaluatePush(context.Background(), deleteTrunkCtx, nil)
+	if err != nil {
+		t.Fatalf("cold EvaluatePush(trunk): %v", err)
+	}
+	if res.Allowed || res.RejectedBy != "rs-no-delete-default/r-del" {
+		t.Fatalf("deleting custom default branch trunk: allowed=%v rejected_by=%q, want rejected by rs-no-delete-default/r-del", res.Allowed, res.RejectedBy)
+	}
+
+	// Warm pushes must perform 0 DDB reads and 0 DefaultBranchLookup calls.
+	ddbBefore := stores.getCalls.Load()
+	for range 20 {
+		res, err = composite.EvaluatePush(context.Background(), deleteTrunkCtx, nil)
+		if err != nil || res.Allowed {
+			t.Fatalf("warm EvaluatePush(trunk): allowed=%v err=%v, want rejected", res.Allowed, err)
+		}
+		res, err = composite.EvaluatePush(context.Background(), deleteMainCtx, nil)
+		if err != nil || !res.Allowed {
+			t.Fatalf("warm EvaluatePush(main): allowed=%v err=%v, want allowed (trunk is default)", res.Allowed, err)
+		}
+	}
+	if got := lookupCalls.Load(); got != 0 {
+		t.Fatalf("DefaultBranchLookup called %d times when PushContext.DefaultBranch was set, want 0", got)
+	}
+	if got := stores.getCalls.Load(); got != ddbBefore {
+		t.Fatalf("warm pushes triggered %d extra DDB GetItem reads, want 0", got-ddbBefore)
+	}
+
+	// Empty DefaultBranch with nil lookup defaults to refs/heads/main with 0 extra DDB reads.
+	compositeNilLookup := NewCompositeHookEvaluator(eval, nil, nil)
+	deleteMainDefaultCtx := buildWasmPushContextWithOptions(pushContextOptions{
+		Repo:      rk,
+		Meta:      ddb.RepoMeta{Repo: rk},
+		ActorID:   "usr_dev",
+		Operation: wasm.OperationReceivePack,
+		Updates: []ddb.RefUpdate{
+			{RefName: "refs/heads/main", OldOID: "1111111111111111111111111111111111111111", NewOID: ddb.ZeroOID},
+		},
+	})
+	ddbBefore = stores.getCalls.Load()
+	res, err = compositeNilLookup.EvaluatePush(context.Background(), deleteMainDefaultCtx, nil)
+	if err != nil || res.Allowed {
+		t.Fatalf("empty DefaultBranch fallback to refs/heads/main: allowed=%v err=%v, want rejected", res.Allowed, err)
+	}
+	if got := stores.getCalls.Load(); got != ddbBefore {
+		t.Fatalf("empty DefaultBranch warm push triggered %d extra DDB reads, want 0", got-ddbBefore)
+	}
+}

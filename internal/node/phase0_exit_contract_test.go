@@ -791,3 +791,161 @@ func TestPhase0Exit_200kFileBranchCreationBenchmarkUnder10ms(t *testing.T) {
 	}
 	t.Logf("ADR-0007 §8.2 benchmark 2a (200k-file branch creation + 100 push rules): %v (< %v)", elapsed, budget)
 }
+
+type fixedMergeTokenVerifier struct {
+	auth *wasm.GateAuthorization
+	err  error
+}
+
+func (s fixedMergeTokenVerifier) VerifyMergeToken(_ context.Context, _ string, _ tenant.RepoKey, _ []ddb.RefUpdate) (*wasm.GateAuthorization, error) {
+	return s.auth, s.err
+}
+
+type stubProtectedRefChecker struct {
+	protected bool
+}
+
+func (s stubProtectedRefChecker) IsProtectedRef(_ context.Context, _ tenant.RepoKey, _ ddb.RepoMeta, _ string) (bool, error) {
+	return s.protected, nil
+}
+
+type errCommitter struct {
+	err error
+}
+
+func (c errCommitter) CommitPush(_ context.Context, _ ddb.CommitPushInput) (ddb.CommitPushResult, error) {
+	return ddb.CommitPushResult{}, c.err
+}
+
+func TestPhase0Exit_MergeRefsTokenRejectionVerdicts(t *testing.T) {
+	base := setupMergeRefsFixture(t)
+	nvmeCache, err := cache.New(cache.Config{Root: t.TempDir()})
+	if err != nil {
+		t.Fatalf("cache.New: %v", err)
+	}
+	gitExec := gitexec.NewSubprocessExecutor(gitexec.Config{DefaultTimeout: 5 * time.Second})
+	ctx := incomingCtxWithActor(string(base.repoKey.TenantID), string(base.repoKey.RepoID), ServiceActorGate)
+
+	cases := []struct {
+		name         string
+		protected    bool
+		mergeToken   string
+		verifier     MergeTokenVerifier
+		committer    PushCommitter
+		wantErrSub   string
+		wantVerdictM string
+	}{
+		{
+			name:         "fast_fail_missing_token",
+			protected:    true,
+			mergeToken:   "",
+			verifier:     nil,
+			committer:    &fakeMergeCommitter{metaStore: base.metaStore},
+			wantErrSub:   "MERGE_TOKEN_REQUIRED",
+			wantVerdictM: "MERGE_TOKEN_REQUIRED",
+		},
+		{
+			name:         "verifier_not_configured",
+			protected:    true,
+			mergeToken:   "tok-no-verifier",
+			verifier:     nil,
+			committer:    &fakeMergeCommitter{metaStore: base.metaStore},
+			wantErrSub:   "MERGE_TOKEN_INVALID",
+			wantVerdictM: "MERGE_TOKEN_INVALID",
+		},
+		{
+			name:         "verify_merge_token_error",
+			protected:    true,
+			mergeToken:   "tok-bad-sig",
+			verifier:     fixedMergeTokenVerifier{err: fmt.Errorf("signature mismatch")},
+			committer:    &fakeMergeCommitter{metaStore: base.metaStore},
+			wantErrSub:   "MERGE_TOKEN_INVALID",
+			wantVerdictM: "MERGE_TOKEN_INVALID",
+		},
+		{
+			name:       "post_verify_target_ref_mismatch",
+			protected:  true,
+			mergeToken: "tok-wrong-ref",
+			verifier: fixedMergeTokenVerifier{auth: &wasm.GateAuthorization{
+				Verified:   true,
+				DecisionID: "dec_wrong_ref",
+				TargetRef:  "refs/heads/other",
+				JTI:        "jti_wrong_ref",
+			}},
+			committer:    &fakeMergeCommitter{metaStore: base.metaStore},
+			wantErrSub:   "MERGE_TOKEN_REQUIRED",
+			wantVerdictM: "MERGE_TOKEN_REQUIRED",
+		},
+		{
+			name:       "commit_merge_token_replayed",
+			protected:  true,
+			mergeToken: "tok-replayed",
+			verifier: fixedMergeTokenVerifier{auth: &wasm.GateAuthorization{
+				Verified:   true,
+				DecisionID: "dec_replayed",
+				TargetRef:  "refs/heads/main",
+				JTI:        "jti_replayed",
+			}},
+			committer:    errCommitter{err: ddb.ErrMergeTokenReplayed},
+			wantErrSub:   "MERGE_TOKEN_INVALID",
+			wantVerdictM: "MERGE_TOKEN_INVALID",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			verdictStore := &recordingVerdictStore{}
+			outbox := NewVerdictOutbox(VerdictOutboxConfig{Store: verdictStore})
+			srv, err := NewGitDataServer(GitDataServerConfig{
+				Materializer:       base.mat,
+				GitDataExec:        gitExec,
+				Cache:              nvmeCache,
+				Packs:              &fakeInitPackStore{fetcher: newFakePackFetcher()},
+				Committer:          tc.committer,
+				VerdictOutbox:      outbox,
+				MergeTokenVerifier: tc.verifier,
+				ProtectedRefs:      stubProtectedRefChecker{protected: tc.protected},
+				Region:             "us-east-1",
+			})
+			if err != nil {
+				t.Fatalf("NewGitDataServer: %v", err)
+			}
+
+			_, err = srv.MergeRefs(ctx, &rpc.MergeRefsRequest{
+				TenantID:   string(base.repoKey.TenantID),
+				RepoID:     string(base.repoKey.RepoID),
+				BaseRef:    "refs/heads/main",
+				HeadRef:    "refs/heads/feat-ff",
+				Strategy:   "rebase",
+				MergeToken: tc.mergeToken,
+			})
+			if status.Code(err) != codes.PermissionDenied || !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("MergeRefs err = %v, want PermissionDenied containing %q", err, tc.wantErrSub)
+			}
+
+			got := verdictStore.all()
+			if len(got) != 1 {
+				t.Fatalf("recorded rejection verdicts = %d, want 1", len(got))
+			}
+			v := got[0].Verdict
+			if v.Operation != wasm.OperationMergeRefs {
+				t.Errorf("verdict operation = %q, want %q", v.Operation, wasm.OperationMergeRefs)
+			}
+			if v.Decision != ddb.VerdictDecisionReject {
+				t.Errorf("verdict decision = %q, want %q", v.Decision, ddb.VerdictDecisionReject)
+			}
+			if !v.ProtectedRef {
+				t.Errorf("verdict protected_ref = false, want true")
+			}
+			if len(v.RuleOutcomes) != 1 {
+				t.Fatalf("verdict rule_outcomes = %d, want 1", len(v.RuleOutcomes))
+			}
+			if v.RuleOutcomes[0].RuleID != "merge_token_guard" {
+				t.Errorf("verdict rule_id = %q, want merge_token_guard", v.RuleOutcomes[0].RuleID)
+			}
+			if !strings.Contains(v.RuleOutcomes[0].Message, tc.wantVerdictM) {
+				t.Errorf("verdict message = %q, want substring %q", v.RuleOutcomes[0].Message, tc.wantVerdictM)
+			}
+		})
+	}
+}

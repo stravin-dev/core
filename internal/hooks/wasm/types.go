@@ -180,6 +180,7 @@ type PushContext struct {
 	RepoID            string
 	OrgID             string
 	AncestorOrgIDs    []string
+	DefaultBranch     string
 	ActorID           string
 	Principal         *PrincipalClaims
 	PushOptions       []string

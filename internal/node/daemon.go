@@ -34,7 +34,6 @@ import (
 	"stravin.dev/core/internal/storage/ddb"
 	"stravin.dev/core/internal/storage/s3"
 	"stravin.dev/core/internal/telemetry"
-	"stravin.dev/core/internal/tenant"
 )
 
 const (
@@ -347,14 +346,9 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 		protectedRefs = NewPolicyCacheProtectedRefChecker(policyCache)
 	}
 
-	defaultBranchLookup := func(lookupCtx context.Context, rk tenant.RepoKey) string {
-		meta, metaErr := ddbRepo.GetMeta(lookupCtx, rk)
-		if metaErr != nil || meta.DefaultBranch == "" {
-			return ""
-		}
-		return meta.DefaultBranch
-	}
-	compositeHooks := NewCompositeHookEvaluator(rulesetEval, hookEngine, defaultBranchLookup)
+	// DefaultBranch is populated on wasm.PushContext from the already-loaded repoMeta
+	// on every ref-write path, avoiding any extra DynamoDB read on warm pushes (ADR-0007 §5.2).
+	compositeHooks := NewCompositeHookEvaluator(rulesetEval, hookEngine, nil)
 
 	var mergeTokenVerifier MergeTokenVerifier
 	if cfg.GateJWKSURL != "" {

@@ -84,6 +84,7 @@ func buildWasmPushContextWithOptions(opts pushContextOptions) wasm.PushContext {
 		RepoID:            string(opts.Repo.RepoID),
 		OrgID:             directOrg,
 		AncestorOrgIDs:    ancestors,
+		DefaultBranch:     strings.TrimSpace(opts.Meta.DefaultBranch),
 		ActorID:           actorID,
 		Principal:         principal,
 		PushOptions:       pushOpts,

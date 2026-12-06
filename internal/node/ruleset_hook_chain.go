@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"stravin.dev/core/internal/hooks/ruleset"
 	"stravin.dev/core/internal/hooks/wasm"
@@ -279,13 +280,16 @@ func buildRulesetEvalRequest(ctx context.Context, pushCtx wasm.PushContext, look
 		}
 	}
 
-	defaultBranch := "refs/heads/main"
-	if lookup != nil {
+	defaultBranch := strings.TrimSpace(pushCtx.DefaultBranch)
+	if defaultBranch == "" && lookup != nil {
 		if rk, err := tenant.NewRepoKey(pushCtx.TenantID, pushCtx.RepoID); err == nil {
-			if resolved := lookup(ctx, rk); resolved != "" {
+			if resolved := strings.TrimSpace(lookup(ctx, rk)); resolved != "" {
 				defaultBranch = resolved
 			}
 		}
+	}
+	if defaultBranch == "" {
+		defaultBranch = "refs/heads/main"
 	}
 
 	principal := ruleset.PrincipalClaims{
