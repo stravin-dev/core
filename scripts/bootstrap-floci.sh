@@ -12,6 +12,8 @@ TABLE="${STRAVIN_DDB_TABLE:-stravin-core}"
 KMS_ALIAS="${STRAVIN_KMS_ALIAS:-alias/stravin-local-dev}"
 TENANT="${STRAVIN_DEFAULT_TENANT:-local}"
 REPOS="${STRAVIN_DEFAULT_REPOS:-${STRAVIN_DEFAULT_REPO:-demo,repo-1,repo-2,repo-3}}"
+ROOT_ORG="${STRAVIN_DEFAULT_ROOT_ORG:-org_root}"
+POLICY_JWKS_JSON="${STRAVIN_POLICY_JWKS_JSON:-}"
 
 echo "[floci-init] Bootstrapping Floci at ${AWS_ENDPOINT_URL} (region=${AWS_DEFAULT_REGION})"
 
@@ -83,6 +85,10 @@ for R in $REPOS; do
     continue
   fi
   META_PK="T#${TENANT}#REPO#${REPO}"
+  ANCESTOR_ATTR=""
+  if [ -n "${ROOT_ORG}" ]; then
+    ANCESTOR_ATTR=", \"ancestor_org_ids\": {\"L\": [{\"S\": \"${ROOT_ORG}\"}]}"
+  fi
   if aws dynamodb put-item \
     --table-name "${TABLE}" \
     --item "{
@@ -92,7 +98,7 @@ for R in $REPOS; do
       \"failover_epoch\": {\"N\": \"1\"},
       \"ref_shards\": {\"N\": \"1\"},
       \"manifest_shards\": {\"N\": \"1\"},
-      \"write_state\": {\"S\": \"ACTIVE\"}
+      \"write_state\": {\"S\": \"ACTIVE\"}${ANCESTOR_ATTR}
     }" \
     --condition-expression "attribute_not_exists(PK)" >/dev/null 2>&1; then
     echo "[floci-init] Seeded default repo META item (${META_PK})"
@@ -101,5 +107,11 @@ for R in $REPOS; do
   fi
 done
 IFS="$OLD_IFS"
+
+# 6. Optional local policy JWKS document in S3 (public keys only)
+if [ -n "${POLICY_JWKS_JSON}" ]; then
+  printf '%s' "${POLICY_JWKS_JSON}" | aws s3 cp - "s3://${BUCKET}/jwks/policy.json" --content-type "application/json" >/dev/null
+  echo "[floci-init] Uploaded policy JWKS to s3://${BUCKET}/jwks/policy.json"
+fi
 
 echo "[floci-init] Bootstrap complete."

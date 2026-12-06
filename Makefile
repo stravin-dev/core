@@ -23,6 +23,8 @@ ADMIN_URL ?=
 ADMIN_TOKEN ?=
 SEED_RULESETS ?=
 RULESET_ORG ?= org_root
+RULESET_SIGNING_KEY ?=
+RULESET_SIGNING_KID ?=
 OTEL_ENDPOINT ?=
 SEED ?= 0
 SCENARIOS ?=
@@ -86,6 +88,8 @@ load-test: build-loadgen
 		$(if $(ADMIN_URL),--admin-url "$(ADMIN_URL)",) \
 		$(if $(ADMIN_TOKEN),--admin-token "$(ADMIN_TOKEN)",) \
 		$(if $(filter 1 true yes,$(SEED_RULESETS)),--seed-rulesets --ruleset-org "$(RULESET_ORG)",) \
+		$(if $(RULESET_SIGNING_KEY),--ruleset-signing-key "$(RULESET_SIGNING_KEY)",) \
+		$(if $(RULESET_SIGNING_KID),--ruleset-signing-kid "$(RULESET_SIGNING_KID)",) \
 		--otel-endpoint "$(OTEL_ENDPOINT)" \
 		--seed $(SEED) \
 		$(if $(SCENARIOS),--scenarios "$(SCENARIOS)",) \

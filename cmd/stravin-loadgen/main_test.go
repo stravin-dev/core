@@ -170,6 +170,54 @@ func TestMainSeedsRulesetsBeforeRunning(t *testing.T) {
 	}
 }
 
+func TestMainForwardsRulesetSigningKeyAndKIDFlags(t *testing.T) {
+	var gotKey, gotKID string
+	var runs atomic.Int64
+	var telBuf bytes.Buffer
+	tel, _, err := loadgen.NewInMemoryTelemetry(&telBuf)
+	if err != nil {
+		t.Fatalf("NewInMemoryTelemetry: %v", err)
+	}
+	reg := loadgen.NewRegistry()
+	_ = reg.Register(&testScenario{name: "agent-smoke", persona: loadgen.PersonaAgent, runs: &runs})
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"--devs=0",
+		"--agents=1",
+		"--duration=50ms",
+		"--think-min=10ms",
+		"--think-max=10ms",
+		"--ramp-up=0s",
+		"--otel-endpoint=",
+		"--seed-rulesets",
+		"--admin-url=http://127.0.0.1:8081",
+		"--admin-token=secret",
+		"--ruleset-signing-key=test-key-material",
+		"--ruleset-signing-kid=bench-kid-9",
+	}, runtimeDeps{
+		newTelemetry: func(context.Context, string) (*loadgen.Telemetry, error) { return tel, nil },
+		newRegistry:  func() *loadgen.Registry { return reg },
+		seedRulesets: func(_ context.Context, cfg loadgen.Config) (loadgen.RulesetSeedResult, error) {
+			gotKey = cfg.RulesetSigningKey
+			gotKID = cfg.RulesetSigningKID
+			return loadgen.RulesetSeedResult{
+				TenantID:     cfg.Tenant,
+				ScopeType:    "org",
+				ScopeID:      cfg.RulesetOrgID,
+				BundleSHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			}, nil
+		},
+	}, &stdout, &stderr)
+
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if gotKey != "test-key-material" || gotKID != "bench-kid-9" {
+		t.Fatalf("seedRulesets received key=%q kid=%q, want test-key-material / bench-kid-9", gotKey, gotKID)
+	}
+}
+
 func TestDefaultRegistryHas22ScenariosAndCLIFiltering(t *testing.T) {
 	deps := defaultDeps(&bytes.Buffer{})
 	reg := deps.newRegistry()

@@ -5,11 +5,15 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -21,8 +25,10 @@ const (
 	// for ADR-0007 §8.2 Benchmark 1.
 	DefaultBenchmarkOrgID = "org_root"
 
+	// DefaultRulesetSigningKID is the default JWS kid used when signing benchmark ruleset policies.
+	DefaultRulesetSigningKID = "loadgen-benchmark-1"
+
 	defaultRulesetSeedTimeout = 15 * time.Second
-	defaultRulesetSigningKID  = "loadgen-benchmark-1"
 	maxAdminResponseBytes     = 1 << 20 // 1 MiB
 )
 
@@ -198,7 +204,7 @@ func SeedRulesetPolicy(ctx context.Context, cfg RulesetSeedConfig) (RulesetSeedR
 	}
 	kid := strings.TrimSpace(cfg.SigningKeyID)
 	if kid == "" {
-		kid = defaultRulesetSigningKID
+		kid = DefaultRulesetSigningKID
 	}
 
 	policy := BuildBenchmarkRootOrgPolicy(tenantID, orgID)
@@ -251,4 +257,101 @@ func SeedRulesetPolicy(ctx context.Context, cfg RulesetSeedConfig) (RulesetSeedR
 		return RulesetSeedResult{}, fmt.Errorf("loadgen: decode ConfigureRulesetPolicy response: %w", err)
 	}
 	return result, nil
+}
+
+// SeedRulesetPolicyFromConfig resolves any configured signing key/kid from cfg
+// and delegates to SeedRulesetPolicy.
+func SeedRulesetPolicyFromConfig(ctx context.Context, cfg Config, client *http.Client) (RulesetSeedResult, error) {
+	var priv ed25519.PrivateKey
+	if rawKey := strings.TrimSpace(cfg.RulesetSigningKey); rawKey != "" {
+		var err error
+		priv, err = ParseEd25519PrivateKey(rawKey)
+		if err != nil {
+			return RulesetSeedResult{}, err
+		}
+	}
+	return SeedRulesetPolicy(ctx, RulesetSeedConfig{
+		AdminURL:     cfg.AdminURL,
+		AdminToken:   cfg.AdminToken,
+		TenantID:     cfg.Tenant,
+		OrgID:        cfg.RulesetOrgID,
+		SigningKeyID: cfg.RulesetSigningKID,
+		SigningKey:   priv,
+		HTTPClient:   client,
+	})
+}
+
+// ParseEd25519PrivateKey parses an Ed25519 private key from either a file path
+// or inline value in PKCS#8 PEM or base64 (standard/URL-safe, 32-byte seed or
+// 64-byte Ed25519 private key) format.
+func ParseEd25519PrivateKey(raw string) (ed25519.PrivateKey, error) {
+	input := strings.TrimSpace(raw)
+	if input == "" {
+		return nil, errors.New("loadgen: empty ruleset signing key")
+	}
+
+	if strings.Contains(input, "-----BEGIN") {
+		return parseEd25519PEM([]byte(input))
+	}
+
+	// #nosec G304 -- operator-supplied CLI flag / env var key file path
+	if fileBytes, err := os.ReadFile(input); err == nil {
+		trimmed := bytes.TrimSpace(fileBytes)
+		if bytes.Contains(trimmed, []byte("-----BEGIN")) {
+			return parseEd25519PEM(trimmed)
+		}
+		return parseEd25519Base64(string(trimmed))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("loadgen: read ruleset signing key file %q: %w", input, err)
+	}
+
+	if priv, err := parseEd25519Base64(input); err == nil {
+		return priv, nil
+	}
+	if strings.ContainsAny(input, `/\`) || strings.HasSuffix(input, ".pem") || strings.HasSuffix(input, ".key") {
+		return nil, fmt.Errorf("loadgen: ruleset signing key file %q not found", input)
+	}
+	return nil, errors.New("loadgen: invalid ruleset signing key (expected PKCS#8 PEM, base64 Ed25519 seed/key, or readable key file path)")
+}
+
+func parseEd25519PEM(data []byte) (ed25519.PrivateKey, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, errors.New("loadgen: invalid PEM block in ruleset signing key")
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("loadgen: parse PKCS#8 ruleset signing key: %w", err)
+	}
+	priv, ok := parsed.(ed25519.PrivateKey)
+	if !ok {
+		return nil, fmt.Errorf("loadgen: ruleset signing key must be Ed25519 (got %T)", parsed)
+	}
+	return priv, nil
+}
+
+func parseEd25519Base64(raw string) (ed25519.PrivateKey, error) {
+	cleaned := strings.TrimSpace(raw)
+	encodings := []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	}
+	for _, enc := range encodings {
+		decoded, err := enc.DecodeString(cleaned)
+		if err != nil {
+			continue
+		}
+		switch len(decoded) {
+		case ed25519.SeedSize:
+			return ed25519.NewKeyFromSeed(decoded), nil
+		case ed25519.PrivateKeySize:
+			return ed25519.PrivateKey(decoded), nil
+		default:
+			return nil, fmt.Errorf("loadgen: invalid Ed25519 key length %d bytes (want %d or %d)",
+				len(decoded), ed25519.SeedSize, ed25519.PrivateKeySize)
+		}
+	}
+	return nil, errors.New("loadgen: invalid base64 ruleset signing key")
 }

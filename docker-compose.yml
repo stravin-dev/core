@@ -39,6 +39,8 @@ services:
       STRAVIN_DEFAULT_TENANT: "local"
       STRAVIN_DEFAULT_REPO: "demo"
       STRAVIN_DEFAULT_REPOS: "${STRAVIN_DEFAULT_REPOS:-demo,repo-1,repo-2,repo-3}"
+      STRAVIN_DEFAULT_ROOT_ORG: "${STRAVIN_DEFAULT_ROOT_ORG:-org_root}"
+      STRAVIN_POLICY_JWKS_JSON: "${STRAVIN_POLICY_JWKS_JSON:-}"
     entrypoint: ["/bin/sh", "/scripts/bootstrap-floci.sh"]
     volumes:
       - ./scripts/bootstrap-floci.sh:/scripts/bootstrap-floci.sh:ro
@@ -131,6 +133,8 @@ services:
       STRAVIN_NODE_PEERS: "stravin-node:9090"
       STRAVIN_INTERNAL_GRPC_TOKEN: "${STRAVIN_INTERNAL_GRPC_TOKEN:-stravin-local-internal-grpc-token}"
       STRAVIN_GRPC_ALLOW_INSECURE: "${STRAVIN_GRPC_ALLOW_INSECURE:-true}"
+      STRAVIN_ADMIN_TOKEN: "${STRAVIN_ADMIN_TOKEN:-}"
+      STRAVIN_POLICY_JWKS_URL: "${STRAVIN_POLICY_JWKS_URL:-}"
       STRAVIN_AUTH_TOKENS: "${STRAVIN_AUTH_TOKENS:-local:dev:stravin-local-dev-token,default:platform:stravin-local-platform-token}"
       STRAVIN_AUTH_URL: "${STRAVIN_AUTH_URL:-}"
       STRAVIN_AUTH_TENANT_ID: "${STRAVIN_AUTH_TENANT_ID:-default}"
@@ -176,6 +180,8 @@ services:
       STRAVIN_KMS_KEY_ID: "alias/stravin-local-dev"
       STRAVIN_INTERNAL_GRPC_TOKEN: "${STRAVIN_INTERNAL_GRPC_TOKEN:-stravin-local-internal-grpc-token}"
       STRAVIN_GRPC_ALLOW_INSECURE: "${STRAVIN_GRPC_ALLOW_INSECURE:-true}"
+      STRAVIN_ADMIN_TOKEN: "${STRAVIN_ADMIN_TOKEN:-}"
+      STRAVIN_POLICY_JWKS_URL: "${STRAVIN_POLICY_JWKS_URL:-}"
       STRAVIN_LEASE_REFRESH_INTERVAL: "${STRAVIN_LEASE_REFRESH_INTERVAL:-1s}"
       STRAVIN_NODE_MAX_UPLOAD_PACKS: "${STRAVIN_NODE_MAX_UPLOAD_PACKS:-10}"
       STRAVIN_NODE_UPLOAD_PACK_QUEUE_TIMEOUT: "${STRAVIN_NODE_UPLOAD_PACK_QUEUE_TIMEOUT:-15s}"

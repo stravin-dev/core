@@ -2,9 +2,18 @@ package loadgen
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -185,5 +194,221 @@ func TestParseFlags_SeedRulesetsRequiresAdminURLAndToken(t *testing.T) {
 	}
 	if !cfg.SeedRulesets || cfg.RulesetOrgID != "org_bench" {
 		t.Fatalf("cfg = %+v", cfg)
+	}
+}
+
+func encodePKCS8PEM(t *testing.T, key any) []byte {
+	t.Helper()
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("MarshalPKCS8PrivateKey: %v", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+}
+
+func TestParseEd25519PrivateKey_PEMBase64AndFile(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pemBytes := encodePKCS8PEM(t, priv)
+
+	tmpDir := t.TempDir()
+	pemFile := filepath.Join(tmpDir, "policy.pem")
+	if err := os.WriteFile(pemFile, pemBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile pem: %v", err)
+	}
+	b64File := filepath.Join(tmpDir, "policy.b64")
+	if err := os.WriteFile(b64File, []byte(base64.StdEncoding.EncodeToString(priv.Seed())+"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile b64: %v", err)
+	}
+
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{"inline_pem", string(pemBytes)},
+		{"file_pem", pemFile},
+		{"inline_base64_seed", base64.StdEncoding.EncodeToString(priv.Seed())},
+		{"inline_raw_url_base64_seed", base64.RawURLEncoding.EncodeToString(priv.Seed())},
+		{"inline_base64_full_key", base64.StdEncoding.EncodeToString(priv)},
+		{"file_base64_seed", b64File},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseEd25519PrivateKey(tc.input)
+			if err != nil {
+				t.Fatalf("ParseEd25519PrivateKey(%s): %v", tc.name, err)
+			}
+			if !got.Equal(priv) {
+				t.Fatalf("parsed key mismatch for %s", tc.name)
+			}
+		})
+	}
+
+	// Non-Ed25519 PEM key rejected.
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	if _, err := ParseEd25519PrivateKey(string(encodePKCS8PEM(t, ecKey))); err == nil {
+		t.Fatal("expected error for non-Ed25519 PEM key")
+	}
+
+	// Wrong length base64 rejected.
+	if _, err := ParseEd25519PrivateKey(base64.StdEncoding.EncodeToString([]byte("short"))); err == nil {
+		t.Fatal("expected error for short base64 key")
+	}
+
+	// Nonexistent file path rejected.
+	if _, err := ParseEd25519PrivateKey(filepath.Join(tmpDir, "missing.pem")); err == nil {
+		t.Fatal("expected error for missing key file")
+	}
+}
+
+func TestParseFlags_RulesetSigningFlagsAndEnv(t *testing.T) {
+	t.Setenv("STRAVIN_RULESET_SIGNING_KEY", "env-key-value")
+	t.Setenv("STRAVIN_RULESET_SIGNING_KID", "env-kid-1")
+
+	cfg, err := ParseFlags([]string{
+		"--devs=0", "--agents=1",
+		"--seed-rulesets",
+		"--admin-url=http://127.0.0.1:8081",
+		"--admin-token=secret",
+	}, nil)
+	if err != nil {
+		t.Fatalf("ParseFlags env defaults: %v", err)
+	}
+	if cfg.RulesetSigningKey != "env-key-value" || cfg.RulesetSigningKID != "env-kid-1" {
+		t.Fatalf("env defaults not loaded: key=%q kid=%q", cfg.RulesetSigningKey, cfg.RulesetSigningKID)
+	}
+
+	// CLI flags override env vars.
+	cfg, err = ParseFlags([]string{
+		"--devs=0", "--agents=1",
+		"--seed-rulesets",
+		"--admin-url=http://127.0.0.1:8081",
+		"--admin-token=secret",
+		"--ruleset-signing-key=flag-key-value",
+		"--ruleset-signing-kid=flag-kid-2",
+	}, nil)
+	if err != nil {
+		t.Fatalf("ParseFlags flag override: %v", err)
+	}
+	if cfg.RulesetSigningKey != "flag-key-value" || cfg.RulesetSigningKID != "flag-kid-2" {
+		t.Fatalf("flag override failed: key=%q kid=%q", cfg.RulesetSigningKey, cfg.RulesetSigningKID)
+	}
+}
+
+func TestSeedRulesetPolicyFromConfig_VerifiesAgainstLiveJWKS(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	_, wrongPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey wrong: %v", err)
+	}
+
+	const kid = "local-policy-key-1"
+	jwksDoc, err := json.Marshal(map[string]any{
+		"keys": []map[string]string{
+			{
+				"kty": "OKP",
+				"crv": "Ed25519",
+				"kid": kid,
+				"alg": "EdDSA",
+				"use": "sig",
+				"x":   base64.RawURLEncoding.EncodeToString(pub),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal jwks: %v", err)
+	}
+
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(jwksDoc)
+	}))
+	defer jwksSrv.Close()
+
+	keySet, err := jwks.NewJWKSKeySet(context.Background(), jwks.JWKSKeySetConfig{
+		URL:        jwksSrv.URL,
+		HTTPClient: jwksSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewJWKSKeySet: %v", err)
+	}
+	defer func() { _ = keySet.Close() }()
+
+	verifier, err := ruleset.NewEnvelopeVerifier(keySet, nil)
+	if err != nil {
+		t.Fatalf("NewEnvelopeVerifier: %v", err)
+	}
+
+	ddbStore := &stubAdminDDB{}
+	s3Store := &stubAdminS3{}
+	adminSvc, err := admin.NewService(ddbStore, s3Store, nil, admin.WithPolicyVerifier(verifier))
+	if err != nil {
+		t.Fatalf("admin.NewService: %v", err)
+	}
+	handler, err := admin.NewHTTPHandler(admin.HTTPHandlerConfig{
+		Service:    adminSvc,
+		AdminToken: "jwks-admin-secret",
+	})
+	if err != nil {
+		t.Fatalf("admin.NewHTTPHandler: %v", err)
+	}
+	adminSrv := httptest.NewServer(handler)
+	defer adminSrv.Close()
+
+	pemPath := filepath.Join(t.TempDir(), "policy-signing.pem")
+	if err := os.WriteFile(pemPath, encodePKCS8PEM(t, priv), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// 1. Valid PEM file + matching kid succeeds.
+	cfg := DefaultConfig()
+	cfg.AdminURL = adminSrv.URL
+	cfg.AdminToken = "jwks-admin-secret"
+	cfg.Tenant = "local"
+	cfg.RulesetOrgID = "org_root"
+	cfg.RulesetSigningKey = pemPath
+	cfg.RulesetSigningKID = kid
+
+	res, err := SeedRulesetPolicyFromConfig(context.Background(), cfg, adminSrv.Client())
+	if err != nil {
+		t.Fatalf("SeedRulesetPolicyFromConfig(valid PEM): %v", err)
+	}
+	if res.BundleSHA256 == "" || res.ScopeID != "org_root" {
+		t.Fatalf("unexpected seed result: %+v", res)
+	}
+
+	// 2. Valid base64 seed + matching kid succeeds.
+	cfg.RulesetSigningKey = base64.StdEncoding.EncodeToString(priv.Seed())
+	if _, err := SeedRulesetPolicyFromConfig(context.Background(), cfg, adminSrv.Client()); err != nil {
+		t.Fatalf("SeedRulesetPolicyFromConfig(valid base64): %v", err)
+	}
+
+	// 3. Wrong kid fails with 400 Bad Request.
+	cfg.RulesetSigningKID = "unknown-kid"
+	if _, err := SeedRulesetPolicyFromConfig(context.Background(), cfg, adminSrv.Client()); err == nil || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("expected HTTP 400 for wrong kid, got %v", err)
+	}
+
+	// 4. Wrong signing key with valid kid fails with 400 Bad Request.
+	cfg.RulesetSigningKID = kid
+	cfg.RulesetSigningKey = base64.StdEncoding.EncodeToString(wrongPriv.Seed())
+	if _, err := SeedRulesetPolicyFromConfig(context.Background(), cfg, adminSrv.Client()); err == nil || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("expected HTTP 400 for wrong signing key, got %v", err)
+	}
+
+	// 5. Missing signing key (ephemeral key) fails with 400 Bad Request.
+	cfg.RulesetSigningKey = ""
+	cfg.RulesetSigningKID = ""
+	if _, err := SeedRulesetPolicyFromConfig(context.Background(), cfg, adminSrv.Client()); err == nil || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("expected HTTP 400 for ephemeral key against JWKS verifier, got %v", err)
 	}
 }

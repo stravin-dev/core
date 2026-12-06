@@ -15,29 +15,31 @@ import (
 
 // Config holds CLI and runtime configuration for stravin-loadgen.
 type Config struct {
-	Devs         int
-	Agents       int
-	HTTPURL      string
-	SSHAddr      string
-	SSHKey       string
-	AuthToken    string
-	AdminURL     string
-	AdminToken   string
-	SeedRulesets bool
-	RulesetOrgID string
-	Tenant       string
-	RepoCount    int
-	Seed         int64
-	Duration     time.Duration
-	RampUp       time.Duration
-	ThinkMin     time.Duration
-	ThinkMax     time.Duration
-	OtelEndpoint string
-	FlushTimeout time.Duration
-	CmdTimeout   time.Duration
-	Scenarios    []string
-	MaxRetries   int
-	FailFast     bool
+	Devs              int
+	Agents            int
+	HTTPURL           string
+	SSHAddr           string
+	SSHKey            string
+	AuthToken         string
+	AdminURL          string
+	AdminToken        string
+	SeedRulesets      bool
+	RulesetOrgID      string
+	RulesetSigningKey string
+	RulesetSigningKID string
+	Tenant            string
+	RepoCount         int
+	Seed              int64
+	Duration          time.Duration
+	RampUp            time.Duration
+	ThinkMin          time.Duration
+	ThinkMax          time.Duration
+	OtelEndpoint      string
+	FlushTimeout      time.Duration
+	CmdTimeout        time.Duration
+	Scenarios         []string
+	MaxRetries        int
+	FailFast          bool
 }
 
 // DefaultConfig returns the standard stravin-loadgen defaults.
@@ -48,21 +50,27 @@ func DefaultConfig() Config {
 			flushTimeout = d
 		}
 	}
+	rulesetSigningKID := strings.TrimSpace(os.Getenv("STRAVIN_RULESET_SIGNING_KID"))
+	if rulesetSigningKID == "" {
+		rulesetSigningKID = DefaultRulesetSigningKID
+	}
 	return Config{
-		Devs:         10,
-		Agents:       20,
-		HTTPURL:      "http://127.0.0.1:8080",
-		SSHAddr:      "127.0.0.1:2222",
-		Tenant:       "loadgen",
-		RulesetOrgID: DefaultBenchmarkOrgID,
-		RepoCount:    3,
-		RampUp:       5 * time.Second,
-		ThinkMin:     50 * time.Millisecond,
-		ThinkMax:     500 * time.Millisecond,
-		OtelEndpoint: "http://127.0.0.1:4317",
-		FlushTimeout: flushTimeout,
-		CmdTimeout:   30 * time.Second,
-		MaxRetries:   3,
+		Devs:              10,
+		Agents:            20,
+		HTTPURL:           "http://127.0.0.1:8080",
+		SSHAddr:           "127.0.0.1:2222",
+		Tenant:            "loadgen",
+		RulesetOrgID:      DefaultBenchmarkOrgID,
+		RulesetSigningKey: strings.TrimSpace(os.Getenv("STRAVIN_RULESET_SIGNING_KEY")),
+		RulesetSigningKID: rulesetSigningKID,
+		RepoCount:         3,
+		RampUp:            5 * time.Second,
+		ThinkMin:          50 * time.Millisecond,
+		ThinkMax:          500 * time.Millisecond,
+		OtelEndpoint:      "http://127.0.0.1:4317",
+		FlushTimeout:      flushTimeout,
+		CmdTimeout:        30 * time.Second,
+		MaxRetries:        3,
 	}
 }
 
@@ -86,6 +94,8 @@ func ParseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.AdminToken, "admin-token", "", "optional bearer token for Control Plane admin API")
 	fs.BoolVar(&cfg.SeedRulesets, "seed-rulesets", false, "seed active root-org Push + Branch + Tag rulesets via ConfigureRulesetPolicy before running")
 	fs.StringVar(&cfg.RulesetOrgID, "ruleset-org", cfg.RulesetOrgID, "root organization scope ID used when --seed-rulesets is enabled")
+	fs.StringVar(&cfg.RulesetSigningKey, "ruleset-signing-key", cfg.RulesetSigningKey, "Ed25519 private key (PEM/base64 value or file path) for signing ruleset policy envelopes (env: STRAVIN_RULESET_SIGNING_KEY)")
+	fs.StringVar(&cfg.RulesetSigningKID, "ruleset-signing-kid", cfg.RulesetSigningKID, "key ID (kid) for signed ruleset policy envelopes (env: STRAVIN_RULESET_SIGNING_KID)")
 	fs.StringVar(&cfg.Tenant, "tenant", cfg.Tenant, "Stravin tenant identifier")
 	fs.IntVar(&cfg.RepoCount, "repos", cfg.RepoCount, "number of target repositories (generated as repo-1..repo-N)")
 	fs.Int64Var(&cfg.Seed, "seed", 0, "PRNG seed (0 uses current time)")
@@ -111,6 +121,8 @@ func ParseFlags(args []string, stderr io.Writer) (Config, error) {
 	cfg.AdminURL = strings.TrimSpace(cfg.AdminURL)
 	cfg.AdminToken = strings.TrimSpace(cfg.AdminToken)
 	cfg.RulesetOrgID = strings.TrimSpace(cfg.RulesetOrgID)
+	cfg.RulesetSigningKey = strings.TrimSpace(cfg.RulesetSigningKey)
+	cfg.RulesetSigningKID = strings.TrimSpace(cfg.RulesetSigningKID)
 	cfg.OtelEndpoint = strings.TrimSpace(cfg.OtelEndpoint)
 
 	if err := cfg.Validate(); err != nil {

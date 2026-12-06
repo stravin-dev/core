@@ -37,12 +37,7 @@ func defaultDeps(logOut io.Writer) runtimeDeps {
 			return reg
 		},
 		seedRulesets: func(ctx context.Context, cfg loadgen.Config) (loadgen.RulesetSeedResult, error) {
-			return loadgen.SeedRulesetPolicy(ctx, loadgen.RulesetSeedConfig{
-				AdminURL:   cfg.AdminURL,
-				AdminToken: cfg.AdminToken,
-				TenantID:   cfg.Tenant,
-				OrgID:      cfg.RulesetOrgID,
-			})
+			return loadgen.SeedRulesetPolicyFromConfig(ctx, cfg, nil)
 		},
 	}
 }
