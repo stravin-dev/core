@@ -636,14 +636,30 @@ func TestPhase6_Benchmark2b_100Commits100Rules200kRepo(t *testing.T) {
 		t.Fatalf("warmup EvaluatePush failed: res=%+v err=%v", res, err)
 	}
 
-	start := time.Now()
-	res, err := composite.EvaluatePush(context.Background(), pushCtx, reader)
-	elapsed := time.Since(start)
-	if err != nil || !res.Allowed {
-		t.Fatalf("Benchmark 2b EvaluatePush failed: res=%+v err=%v", res, err)
+	const samples = 3
+	durations := make([]time.Duration, samples)
+	for i := range samples {
+		start := time.Now()
+		res, err := composite.EvaluatePush(context.Background(), pushCtx, reader)
+		durations[i] = time.Since(start)
+		if err != nil || !res.Allowed {
+			t.Fatalf("Benchmark 2b sample %d EvaluatePush failed: res=%+v err=%v", i, res, err)
+		}
 	}
-	t.Logf("ADR-0007 §8.2 Benchmark 2b (100 commits x 100 rules on 200k-file repo via native RulesetEvaluator): %v (budget < 50ms)", elapsed)
-	if elapsed >= 50*time.Millisecond {
-		t.Fatalf("Benchmark 2b took %v, exceeds ADR-0007 §8.2 budget (< 50 ms)", elapsed)
+	// Median of 3 samples avoids false failures from a single CI VM steal-time or GC spike
+	// while still enforcing the strict < 50ms ADR-0007 §8.2 budget.
+	if durations[0] > durations[1] {
+		durations[0], durations[1] = durations[1], durations[0]
+	}
+	if durations[1] > durations[2] {
+		durations[1], durations[2] = durations[2], durations[1]
+	}
+	if durations[0] > durations[1] {
+		durations[0], durations[1] = durations[1], durations[0]
+	}
+	median := durations[1]
+	t.Logf("ADR-0007 §8.2 Benchmark 2b (100 commits x 100 rules on 200k-file repo via native RulesetEvaluator): median=%v samples=%v (budget < 50ms)", median, durations)
+	if median >= 50*time.Millisecond {
+		t.Fatalf("Benchmark 2b median took %v, exceeds ADR-0007 §8.2 budget (< 50 ms)", median)
 	}
 }
