@@ -191,6 +191,15 @@ func (h *ReceivePackHandler) HandleReceivePack(ctx context.Context, meta rpc.Req
 		}
 	}
 
+	// 0b. Restrict refs/stravin/gate/* speculative ref writes exclusively to svc:stravin-gate.
+	if gateErr := validateGateRefWriteAuthorization(cmds, meta.ActorID); gateErr != nil {
+		if !reportStatus {
+			return status.Errorf(codes.PermissionDenied, "node: %v", gateErr)
+		}
+		reason := gateErr.Error()
+		return h.sendAllRejected(stream, reportStatus, useSideBand, "unpack ok", cmds, reason, []string{"remote: " + reason + "\n"})
+	}
+
 	// 1. Fail-closed regional write-lease check before accepting writes.
 	if err := h.leaseRefresher.CheckWriteAllowed(); err != nil {
 		return status.Errorf(codes.FailedPrecondition, "node: regional write lease unavailable: %v", err)
@@ -305,6 +314,7 @@ func (h *ReceivePackHandler) HandleReceivePack(ctx context.Context, meta rpc.Req
 	overlapRes := coord.Execute(ctx, pushOverlapRequest{
 		Repo:          repo,
 		Meta:          repoMeta,
+		ActorID:       meta.ActorID,
 		Updates:       cmds,
 		NeedsPack:     needsPack,
 		PackSHA256:    packSHA256,
@@ -613,6 +623,7 @@ func (h *ReceivePackHandler) completeAndVerifyPack(
 type pushOverlapRequest struct {
 	Repo          tenant.RepoKey
 	Meta          ddb.RepoMeta
+	ActorID       string
 	Updates       []ddb.RefUpdate
 	NeedsPack     bool
 	PackSHA256    string
@@ -681,7 +692,13 @@ func (c *pushOverlapCoordinator) Execute(ctx context.Context, req pushOverlapReq
 			))
 			defer hookSpan.End()
 
-			pushCtx := buildWasmPushContext(req.Repo, req.Meta.EffectiveObjectFormat(), req.Updates)
+			pushCtx := buildWasmPushContextWithOptions(pushContextOptions{
+				Repo:      req.Repo,
+				Meta:      req.Meta,
+				ActorID:   req.ActorID,
+				Operation: wasm.OperationReceivePack,
+				Updates:   req.Updates,
+			})
 			var reader wasm.ObjectReader
 			if req.PackReader != nil {
 				reader = NewPackObjectReaderAdapter(req.PackReader)
@@ -847,29 +864,6 @@ func pushNeedsPack(cmds []ddb.RefUpdate) bool {
 		}
 	}
 	return false
-}
-
-func buildWasmPushContext(repo tenant.RepoKey, objectFormat ddb.ObjectFormat, cmds []ddb.RefUpdate) wasm.PushContext {
-	updates := make([]wasm.RefUpdate, 0, len(cmds))
-	for _, c := range cmds {
-		oldOID, _ := pack.ParseOID(c.OldOID)
-		newOID, _ := pack.ParseOID(c.NewOID)
-		oldRaw, _ := oldOID.SHA1Bytes()
-		newRaw, _ := newOID.SHA1Bytes()
-		updates = append(updates, wasm.RefUpdate{
-			Ref:       c.RefName,
-			OldOID:    oldRaw,
-			NewOID:    newRaw,
-			OldOIDHex: c.OldOID,
-			NewOIDHex: c.NewOID,
-		})
-	}
-	return wasm.PushContext{
-		TenantID:     string(repo.TenantID),
-		RepoID:       string(repo.RepoID),
-		ObjectFormat: string(ddb.NormalizeObjectFormat(objectFormat)),
-		Updates:      updates,
-	}
 }
 
 func buildHookRejectStatuses(cmds []ddb.RefUpdate, res wasm.PipelineResult, fallbackMsg string) []refStatus {

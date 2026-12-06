@@ -69,20 +69,22 @@ type RegisterRepoInput struct {
 	ManifestShards int
 	DefaultBranch  string
 	ObjectFormat   ddb.ObjectFormat
+	AncestorOrgIDs []string
 	Idempotent     bool
 }
 
 // RegisterRepoResult summarizes a registered repository META item.
 type RegisterRepoResult struct {
-	TenantID       string `json:"tenant_id"`
-	RepoID         string `json:"repo_id"`
-	HomeRegion     string `json:"home_region"`
-	FailoverEpoch  uint64 `json:"failover_epoch"`
-	RefShards      int    `json:"ref_shards"`
-	ManifestShards int    `json:"manifest_shards"`
-	DefaultBranch  string `json:"default_branch"`
-	ObjectFormat   string `json:"object_format"`
-	Created        bool   `json:"created"`
+	TenantID       string   `json:"tenant_id"`
+	RepoID         string   `json:"repo_id"`
+	HomeRegion     string   `json:"home_region"`
+	FailoverEpoch  uint64   `json:"failover_epoch"`
+	RefShards      int      `json:"ref_shards"`
+	ManifestShards int      `json:"manifest_shards"`
+	DefaultBranch  string   `json:"default_branch"`
+	ObjectFormat   string   `json:"object_format"`
+	AncestorOrgIDs []string `json:"ancestor_org_ids,omitempty"`
+	Created        bool     `json:"created"`
 }
 
 // RegisterRepo writes a repository META item to DynamoDB.
@@ -125,6 +127,7 @@ func (s *Service) RegisterRepo(ctx context.Context, in RegisterRepoInput) (Regis
 		WriteState:     lease.ModeActive,
 		DefaultBranch:  defaultBranch,
 		ObjectFormat:   objectFormat,
+		AncestorOrgIDs: append([]string(nil), in.AncestorOrgIDs...),
 	}
 
 	created := true
@@ -145,6 +148,7 @@ func (s *Service) RegisterRepo(ctx context.Context, in RegisterRepoInput) (Regis
 		ManifestShards: meta.ManifestShards,
 		DefaultBranch:  meta.DefaultBranch,
 		ObjectFormat:   string(meta.EffectiveObjectFormat()),
+		AncestorOrgIDs: meta.AncestorOrgIDs,
 		Created:        created,
 	}, nil
 }

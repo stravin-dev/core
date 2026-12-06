@@ -41,6 +41,7 @@ type GitDataExecutor interface {
 	ExecCatFileBatch(ctx context.Context, req CatFileBatchRequest) (map[string][]byte, error)
 	ExecInitRepoCommit(ctx context.Context, req InitRepoCommitRequest) (InitRepoCommitResult, error)
 	ExecMergeRefs(ctx context.Context, req MergeRefsRequest) (MergeRefsResult, error)
+	ExecCreateCommit(ctx context.Context, req CreateCommitRequest) (CreateCommitResult, error)
 }
 
 // RevParseRequest configures `git rev-parse --verify`.

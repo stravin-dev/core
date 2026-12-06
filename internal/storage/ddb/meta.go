@@ -23,8 +23,27 @@ type RepoMeta struct {
 	WriteState      lease.Mode
 	DefaultBranch   string
 	ObjectFormat    ObjectFormat
+	AncestorOrgIDs  []string
 	RefVersion      uint64
 	ManifestVersion uint64
+}
+
+// ValidateAncestorOrgIDs checks that an ordered org ancestry chain
+// [root_org, parent_orgs..., direct_org] contains non-empty, unique org IDs
+// without key delimiter or control characters.
+func ValidateAncestorOrgIDs(ids []string) error {
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" || id != raw || strings.ContainsAny(id, "#\r\n\x00") {
+			return fmt.Errorf("%w: invalid ancestor_org_id %q", ErrInvalidInput, raw)
+		}
+		if _, dup := seen[id]; dup {
+			return fmt.Errorf("%w: duplicate ancestor_org_id %q", ErrInvalidInput, id)
+		}
+		seen[id] = struct{}{}
+	}
+	return nil
 }
 
 // EffectiveObjectFormat returns the repository's object format, defaulting to sha1
@@ -51,6 +70,9 @@ func (m RepoMeta) Validate() error {
 		return err
 	}
 	if err := ValidateObjectFormat(m.ObjectFormat); err != nil {
+		return err
+	}
+	if err := ValidateAncestorOrgIDs(m.AncestorOrgIDs); err != nil {
 		return err
 	}
 	switch m.WriteState {
@@ -137,6 +159,10 @@ func (r *Repository) UpdateMeta(ctx context.Context, meta RepoMeta, expectedEpoc
 		expr += ", object_format = :object_format"
 		values[":object_format"] = attrS(string(meta.EffectiveObjectFormat()))
 	}
+	if meta.AncestorOrgIDs != nil {
+		expr += ", ancestor_org_ids = :ancestor_org_ids"
+		values[":ancestor_org_ids"] = marshalStringList(meta.AncestorOrgIDs)
+	}
 
 	_, err = r.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 		TableName:                 aws.String(r.tableName),
@@ -148,6 +174,37 @@ func (r *Repository) UpdateMeta(ctx context.Context, meta RepoMeta, expectedEpoc
 	if err != nil {
 		if isConditionalCheckFailed(err) {
 			return ErrEpochConflict
+		}
+		return err
+	}
+	return nil
+}
+
+// UpdateAncestorOrgIDs updates only the materialized ancestor_org_ids attribute
+// on an existing repository META item.
+func (r *Repository) UpdateAncestorOrgIDs(ctx context.Context, repo tenant.RepoKey, ancestorOrgIDs []string) error {
+	if err := repo.Validate(); err != nil {
+		return err
+	}
+	if err := ValidateAncestorOrgIDs(ancestorOrgIDs); err != nil {
+		return err
+	}
+	key, err := MetaKey(repo)
+	if err != nil {
+		return err
+	}
+	_, err = r.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:           aws.String(r.tableName),
+		Key:                 key.AttributeMap(),
+		UpdateExpression:    aws.String("SET ancestor_org_ids = :ancestor_org_ids"),
+		ConditionExpression: aws.String("attribute_exists(PK)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":ancestor_org_ids": marshalStringList(ancestorOrgIDs),
+		},
+	})
+	if err != nil {
+		if isConditionalCheckFailed(err) {
+			return ErrNotFound
 		}
 		return err
 	}
@@ -171,6 +228,9 @@ func marshalRepoMeta(key Key, meta RepoMeta) map[string]types.AttributeValue {
 	}
 	if meta.DefaultBranch != "" {
 		item["default_branch"] = attrS(meta.DefaultBranch)
+	}
+	if len(meta.AncestorOrgIDs) > 0 {
+		item["ancestor_org_ids"] = marshalStringList(meta.AncestorOrgIDs)
 	}
 	return item
 }
@@ -197,6 +257,10 @@ func unmarshalRepoMeta(repo tenant.RepoKey, item map[string]types.AttributeValue
 		return RepoMeta{}, err
 	}
 	objFormat := NormalizeObjectFormat(ObjectFormat(getString(item, "object_format")))
+	ancestorOrgIDs, err := unmarshalStringList(item, "ancestor_org_ids")
+	if err != nil {
+		return RepoMeta{}, err
+	}
 	return RepoMeta{
 		Repo:            repo,
 		HomeRegion:      lease.Region(getString(item, "home_region")),
@@ -206,7 +270,39 @@ func unmarshalRepoMeta(repo tenant.RepoKey, item map[string]types.AttributeValue
 		WriteState:      lease.Mode(getString(item, "write_state")),
 		DefaultBranch:   getString(item, "default_branch"),
 		ObjectFormat:    objFormat,
+		AncestorOrgIDs:  ancestorOrgIDs,
 		RefVersion:      refVersion,
 		ManifestVersion: manifestVersion,
 	}, nil
+}
+
+func marshalStringList(items []string) types.AttributeValue {
+	list := make([]types.AttributeValue, 0, len(items))
+	for _, s := range items {
+		list = append(list, attrS(s))
+	}
+	return &types.AttributeValueMemberL{Value: list}
+}
+
+func unmarshalStringList(item map[string]types.AttributeValue, attr string) ([]string, error) {
+	av, ok := item[attr]
+	if !ok {
+		return nil, nil
+	}
+	list, ok := av.(*types.AttributeValueMemberL)
+	if !ok {
+		return nil, fmt.Errorf("ddb: %s attribute is not a list", attr)
+	}
+	out := make([]string, 0, len(list.Value))
+	for _, elem := range list.Value {
+		sv, ok := elem.(*types.AttributeValueMemberS)
+		if !ok {
+			return nil, fmt.Errorf("ddb: %s entry is not a string", attr)
+		}
+		out = append(out, sv.Value)
+	}
+	if err := ValidateAncestorOrgIDs(out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

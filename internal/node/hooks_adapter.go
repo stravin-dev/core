@@ -22,6 +22,13 @@ type HookPolicyStore interface {
 	GetEffectiveHooks(ctx context.Context, repo tenant.RepoKey, orgID string) ([]ddb.HookConfig, error)
 }
 
+// HookChainPolicyStore is an optional extension of HookPolicyStore for ordered
+// ancestor org chain resolution [root_org, parent_orgs..., direct_org, repo].
+// *ddb.Repository satisfies this interface directly.
+type HookChainPolicyStore interface {
+	GetEffectiveHooksChain(ctx context.Context, repo tenant.RepoKey, ancestorOrgIDs []string) ([]ddb.HookConfig, error)
+}
+
 // s3WasmLoader adapts WasmBlobStore to wasm.WasmLoader (GoF Adapter).
 type s3WasmLoader struct {
 	store WasmBlobStore
@@ -46,7 +53,10 @@ type ddbHookConfigStore struct {
 	store HookPolicyStore
 }
 
-var _ wasm.HookConfigStore = (*ddbHookConfigStore)(nil)
+var (
+	_ wasm.HookConfigStore      = (*ddbHookConfigStore)(nil)
+	_ wasm.HookChainConfigStore = (*ddbHookConfigStore)(nil)
+)
 
 // NewDDBHookConfigStore wraps a DynamoDB repository as a wasm.HookConfigStore.
 func NewDDBHookConfigStore(store HookPolicyStore) wasm.HookConfigStore {
@@ -68,6 +78,37 @@ func (s *ddbHookConfigStore) ListHooks(ctx context.Context, tenantID, repoID, or
 		}
 		return nil, err
 	}
+	return convertDDBHooks(ddbHooks), nil
+}
+
+func (s *ddbHookConfigStore) ListHooksForChain(ctx context.Context, tenantID, repoID string, ancestorOrgIDs []string) ([]wasm.HookConfig, error) {
+	if s.store == nil {
+		return nil, nil
+	}
+	rk, err := tenant.NewRepoKey(tenantID, repoID)
+	if err != nil {
+		return nil, err
+	}
+	var ddbHooks []ddb.HookConfig
+	if chainStore, ok := s.store.(HookChainPolicyStore); ok {
+		ddbHooks, err = chainStore.GetEffectiveHooksChain(ctx, rk, ancestorOrgIDs)
+	} else {
+		directOrg := ""
+		if len(ancestorOrgIDs) > 0 {
+			directOrg = ancestorOrgIDs[len(ancestorOrgIDs)-1]
+		}
+		ddbHooks, err = s.store.GetEffectiveHooks(ctx, rk, directOrg)
+	}
+	if err != nil {
+		if errors.Is(err, ddb.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return convertDDBHooks(ddbHooks), nil
+}
+
+func convertDDBHooks(ddbHooks []ddb.HookConfig) []wasm.HookConfig {
 	out := make([]wasm.HookConfig, 0, len(ddbHooks))
 	for _, h := range ddbHooks {
 		out = append(out, wasm.HookConfig{
@@ -79,7 +120,7 @@ func (s *ddbHookConfigStore) ListHooks(ctx context.Context, tenantID, repoID, or
 			FailMode:      wasm.FailMode(h.FailMode),
 		})
 	}
-	return out, nil
+	return out
 }
 
 // packObjectReaderAdapter adapts pack.ObjectReader to wasm.ObjectReader (GoF Adapter).

@@ -16,6 +16,15 @@ const (
 	ObjectFormatSHA256 = "sha256"
 )
 
+// Ref-write operation identifiers carried in PushContext.Operation (ADR-0007 §0.1).
+const (
+	OperationReceivePack  = "receive_pack"
+	OperationWebCommit    = "web_commit"
+	OperationDeleteRef    = "delete_ref"
+	OperationMergeRefs    = "merge_refs"
+	OperationAtomicRefCAS = "atomic_ref_cas"
+)
+
 // Default resource guardrails for Tier 1 synchronous Wasm hooks.
 const (
 	DefaultModuleCacheSize  = 64
@@ -33,13 +42,14 @@ const (
 
 // Sentinel errors returned by the Tier 1 Wasm hook engine.
 var (
-	ErrTimeout             = errors.New("hooks/wasm: execution timed out")
-	ErrBudgetExceeded      = errors.New("hooks/wasm: host-call budget exceeded")
-	ErrMemoryLimitExceeded = errors.New("hooks/wasm: memory limit exceeded")
-	ErrChecksumMismatch    = errors.New("hooks/wasm: wasm sha256 mismatch")
-	ErrInvalidConfig       = errors.New("hooks/wasm: invalid configuration")
-	ErrModuleTrap          = errors.New("hooks/wasm: module trapped")
-	ErrMissingArtifact     = errors.New("hooks/wasm: wasm artifact not found")
+	ErrTimeout              = errors.New("hooks/wasm: execution timed out")
+	ErrBudgetExceeded       = errors.New("hooks/wasm: host-call budget exceeded")
+	ErrMemoryLimitExceeded  = errors.New("hooks/wasm: memory limit exceeded")
+	ErrChecksumMismatch     = errors.New("hooks/wasm: wasm sha256 mismatch")
+	ErrInvalidConfig        = errors.New("hooks/wasm: invalid configuration")
+	ErrModuleTrap           = errors.New("hooks/wasm: module trapped")
+	ErrMissingArtifact      = errors.New("hooks/wasm: wasm artifact not found")
+	ErrMissingAncestorChain = errors.New("hooks/wasm: missing ancestor_org_ids chain metadata")
 )
 
 // WasmLoader fetches content-addressed .wasm hook binaries by lowercase SHA-256 hex digest.
@@ -52,6 +62,12 @@ type WasmLoader interface {
 // Implementations (e.g., DynamoDB) are wired outside this package.
 type HookConfigStore interface {
 	ListHooks(ctx context.Context, tenantID, repoID, orgID string) ([]HookConfig, error)
+}
+
+// HookChainConfigStore is an optional extension of HookConfigStore that resolves
+// hooks across the full ordered ancestor scope chain [root_org, parent_orgs..., direct_org, repo].
+type HookChainConfigStore interface {
+	ListHooksForChain(ctx context.Context, tenantID, repoID string, ancestorOrgIDs []string) ([]HookConfig, error)
 }
 
 // ObjectReader is the narrow read-only Git object inspection contract consumed by HookHostABI.
@@ -120,14 +136,45 @@ func (u RefUpdate) EffectiveNewOIDHex() string {
 	return encodeOIDHex(u.NewOID)
 }
 
-// PushContext describes the incoming Git push evaluated by Tier 1 hooks.
+// GateAuthorization carries verified Gate Merge Token authorization claims
+// attached to a protected-ref transition (ADR-0007 §0.2, §5.1).
+type GateAuthorization struct {
+	Verified   bool   `json:"verified"`
+	DecisionID string `json:"decision_id,omitempty"`
+	TargetRef  string `json:"target_ref,omitempty"`
+}
+
+// PushContext describes the incoming Git ref-write operation evaluated by hooks.
 type PushContext struct {
-	TenantID     string
-	RepoID       string
-	OrgID        string
-	ActorID      string
-	ObjectFormat string
-	Updates      []RefUpdate
+	TenantID          string
+	RepoID            string
+	OrgID             string
+	AncestorOrgIDs    []string
+	ActorID           string
+	Operation         string
+	ObjectFormat      string
+	GateAuthorization *GateAuthorization
+	Updates           []RefUpdate
+}
+
+// EffectiveAncestorOrgIDs returns the ordered org ancestry chain [root_org, ..., direct_org].
+// When AncestorOrgIDs is empty and OrgID is set, it returns a single-element slice [OrgID].
+func (p PushContext) EffectiveAncestorOrgIDs() []string {
+	if len(p.AncestorOrgIDs) > 0 {
+		return p.AncestorOrgIDs
+	}
+	if strings.TrimSpace(p.OrgID) != "" {
+		return []string{strings.TrimSpace(p.OrgID)}
+	}
+	return nil
+}
+
+// EffectiveDirectOrgID returns the direct owning org (last entry in AncestorOrgIDs, or OrgID).
+func (p PushContext) EffectiveDirectOrgID() string {
+	if len(p.AncestorOrgIDs) > 0 {
+		return p.AncestorOrgIDs[len(p.AncestorOrgIDs)-1]
+	}
+	return strings.TrimSpace(p.OrgID)
 }
 
 // EffectiveObjectFormat returns the repository's object format, defaulting to "sha1".
@@ -285,6 +332,7 @@ type EngineConfig struct {
 	MaxCommitsWalked     uint32
 	MaxBlobBytesRead     uint64
 	MaxHostCalls         uint32
+	RequireAncestorChain bool
 	Logger               *slog.Logger
 }
 
