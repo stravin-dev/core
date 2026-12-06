@@ -232,7 +232,7 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 		})
 		var reader wasm.ObjectReader
 		if packReader != nil {
-			reader = NewPackObjectReaderAdapter(packReader)
+			reader = NewPackObjectReaderAdapterWithSignatures(packReader, s.sigVerifier, string(repoKey.TenantID))
 		}
 		hookRes, err := evaluateRefWriteHooks(ctx, s.hookEngine, s.verdictOutbox, repoKey, repoMeta, traceParent, pushCtx, reader)
 		if err != nil {

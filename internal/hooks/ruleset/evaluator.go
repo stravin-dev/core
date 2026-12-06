@@ -2,6 +2,7 @@ package ruleset
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -12,8 +13,14 @@ import (
 
 const (
 	defaultMaxCommitWalkPerRef = 1000
+	defaultCommitPageSize      = 500
 	pushOptionBypassReasonKey  = "bypass-reason="
 )
+
+type cachedCommitWalk struct {
+	commits        []wasm.CommitMeta
+	budgetExceeded bool
+}
 
 // EvaluatorConfig configures the fleet-wide native Go RulesetEvaluator.
 type EvaluatorConfig struct {
@@ -112,7 +119,8 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest, reader wasm.O
 	}
 
 	bypassReason := extractBypassReason(req.PushOptions)
-	var commitCache map[string][]wasm.CommitMeta
+	protectedRefs, anyProtectedRef := computeProtectedRefs(policies, req.RepoID, req.DefaultBranch, req.Updates)
+	var commitCache map[string]cachedCommitWalk
 
 	for _, policy := range policies {
 		for i := range policy.Rulesets {
@@ -122,7 +130,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest, reader wasm.O
 			}
 
 			if rs.raw.TargetCategory == CategoryPush {
-				if err := e.evaluatePushRuleset(ctx, policy.Scope, rs, req, reader, bypassReason, &result); err != nil {
+				if err := e.evaluatePushRuleset(ctx, policy.Scope, rs, req, reader, bypassReason, anyProtectedRef, &result); err != nil {
 					return EvalResult{Allowed: false}, err
 				}
 				continue
@@ -132,7 +140,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest, reader wasm.O
 				if !rs.matchesRef(upd.Ref, req.DefaultBranch) {
 					continue
 				}
-				if err := e.evaluateRefRuleset(ctx, policy.Scope, rs, req, upd, reader, bypassReason, &commitCache, &result); err != nil {
+				if err := e.evaluateRefRuleset(ctx, policy.Scope, rs, req, upd, reader, bypassReason, protectedRefs[upd.Ref], &commitCache, &result); err != nil {
 					return EvalResult{Allowed: false}, err
 				}
 			}
@@ -142,6 +150,26 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest, reader wasm.O
 	return result, nil
 }
 
+func computeProtectedRefs(policies []*CompiledPolicy, repoID, defaultBranch string, updates []RefUpdate) (map[string]bool, bool) {
+	protected := make(map[string]bool, len(updates))
+	anyProtected := false
+	for _, upd := range updates {
+		for _, policy := range policies {
+			for i := range policy.Rulesets {
+				if policy.Rulesets[i].protectsRefForBudget(policy.Scope.ScopeType, repoID, upd.Ref, defaultBranch) {
+					protected[upd.Ref] = true
+					anyProtected = true
+					break
+				}
+			}
+			if protected[upd.Ref] {
+				break
+			}
+		}
+	}
+	return protected, anyProtected
+}
+
 func (e *Evaluator) evaluatePushRuleset(
 	ctx context.Context,
 	scope ScopeKey,
@@ -149,6 +177,7 @@ func (e *Evaluator) evaluatePushRuleset(
 	req EvalRequest,
 	reader wasm.ObjectReader,
 	bypassReason string,
+	anyProtectedRef bool,
 	result *EvalResult,
 ) error {
 	if !rs.hasContentRules || rs.contentRules == nil {
@@ -159,17 +188,41 @@ func (e *Evaluator) evaluatePushRuleset(
 		return nil
 	}
 
-	if err := e.contentPool.Acquire(ctx); err != nil {
-		return fmt.Errorf("hooks/ruleset: acquire content pool for ruleset %q: %w", rs.raw.RulesetID, err)
-	}
-	poolCtx, cancel := context.WithTimeout(ctx, e.contentPool.EffectiveContentBudget(0))
-	contentRes, evalErr := rs.contentRules.EvaluateStream(poolCtx, newObjReader.WalkNewObjects)
-	cancel()
-	e.contentPool.Release()
+	// Active rulesets on protected refs reject with INLINE_EVALUATION_BUDGET_EXCEEDED;
+	// unprotected refs (and shadow-mode rulesets) defer with deferred_rule_ids[] (ADR-0007 §5.4).
+	enforceProtected := anyProtectedRef && rs.raw.Enforcement == EnforcementActive
+	contentRes, evalErr := e.contentPool.RunContentPass(
+		ctx,
+		0,
+		enforceProtected,
+		rs.contentRules.RuleIDs(),
+		func(runCtx context.Context) (wasm.ContentEvalResult, error) {
+			return rs.contentRules.EvaluateStream(runCtx, newObjReader.WalkNewObjects)
+		},
+	)
 	if evalErr != nil {
+		if errors.Is(evalErr, wasm.ErrInlineEvaluationBudgetExceeded) {
+			result.ProtectedRef = true
+			for _, cr := range rs.rules {
+				if !isContentRuleType(cr.raw.Type) {
+					continue
+				}
+				recordBudgetExceeded(scope, rs, cr, "", true, result)
+			}
+			return nil
+		}
 		return fmt.Errorf("hooks/ruleset: content pass for ruleset %q: %w", rs.raw.RulesetID, evalErr)
 	}
-	result.DeferredRuleIDs = append(result.DeferredRuleIDs, contentRes.DeferredRuleIDs...)
+
+	if contentRes.BudgetExceeded {
+		for _, cr := range rs.rules {
+			if !isContentRuleType(cr.raw.Type) {
+				continue
+			}
+			recordBudgetExceeded(scope, rs, cr, "", false, result)
+		}
+		return nil
+	}
 
 	violationsByRule := make(map[string]wasm.ContentViolation, len(contentRes.Violations))
 	for _, v := range contentRes.Violations {
@@ -200,7 +253,8 @@ func (e *Evaluator) evaluateRefRuleset(
 	upd RefUpdate,
 	reader wasm.ObjectReader,
 	bypassReason string,
-	commitCache *map[string][]wasm.CommitMeta,
+	refProtected bool,
+	commitCache *map[string]cachedCommitWalk,
 	result *EvalResult,
 ) error {
 	isCreate := ddb.IsZeroOID(upd.OldOIDHex)
@@ -210,8 +264,9 @@ func (e *Evaluator) evaluateRefRuleset(
 
 	for _, cr := range rs.rules {
 		var (
-			failed bool
-			msg    string
+			failed         bool
+			budgetExceeded bool
+			msg            string
 		)
 
 		switch cr.raw.Type {
@@ -226,17 +281,19 @@ func (e *Evaluator) evaluateRefRuleset(
 				msg = fmt.Sprintf("deletion of %s is blocked by ruleset %s", upd.Ref, rs.raw.RulesetID)
 			}
 		case RuleUpdate:
-			if isUpdate && !gateAuthed {
+			if isUpdate && !gateAuthed && (rs.raw.TargetCategory != CategoryTag || upd.OldOIDHex != upd.NewOIDHex) {
 				failed = true
 				msg = fmt.Sprintf("updates to %s are restricted by ruleset %s", upd.Ref, rs.raw.RulesetID)
 			}
 		case RuleNonFastForward:
 			if isUpdate && upd.OldOIDHex != upd.NewOIDHex && reader != nil {
-				commits, err := e.loadNewCommits(upd, reader, commitCache)
+				commits, overBudget, err := e.loadNewCommitsPaged(ctx, upd, reader, commitCache)
 				if err != nil {
 					return fmt.Errorf("hooks/ruleset: list commits for non_fast_forward on %s: %w", upd.Ref, err)
 				}
-				if !isFastForwardCommits(upd.OldOIDHex, commits) {
+				if overBudget {
+					budgetExceeded = true
+				} else if !isFastForwardCommits(upd.OldOIDHex, commits) {
 					failed = true
 					msg = fmt.Sprintf("non-fast-forward update to %s is blocked by ruleset %s", upd.Ref, rs.raw.RulesetID)
 				}
@@ -265,18 +322,45 @@ func (e *Evaluator) evaluateRefRuleset(
 					msg = fmt.Sprintf("tag name %q violates pattern rule %s", shortName, cr.raw.RuleID)
 				}
 			}
+		case RuleRequiredSignatures:
+			if !isDelete && reader != nil {
+				if rs.raw.TargetCategory == CategoryTag {
+					failed, budgetExceeded, msg = e.evaluateTagSignature(ctx, upd.NewOIDHex, reader)
+				} else {
+					commits, overBudget, err := e.loadNewCommitsPaged(ctx, upd, reader, commitCache)
+					if err != nil {
+						return fmt.Errorf("hooks/ruleset: list commits for %s on %s: %w", cr.raw.Type, upd.Ref, err)
+					}
+					if overBudget {
+						budgetExceeded = true
+					} else {
+						failed, budgetExceeded, msg = e.evaluateCommitSignatures(ctx, commits, reader)
+					}
+				}
+			}
 		case RuleRequiredLinearHistory, RuleRequiredSignoff,
 			RuleCommitMessagePattern, RuleCommitAuthorEmailPattern,
-			RuleCommitterEmailPattern, RuleRequiredSignatures:
+			RuleCommitterEmailPattern:
 			if !isDelete && reader != nil {
-				commits, err := e.loadNewCommits(upd, reader, commitCache)
+				commits, overBudget, err := e.loadNewCommitsPaged(ctx, upd, reader, commitCache)
 				if err != nil {
 					return fmt.Errorf("hooks/ruleset: list commits for %s on %s: %w", cr.raw.Type, upd.Ref, err)
 				}
-				failed, msg = e.evaluateCommitRule(ctx, cr, commits, reader)
+				if overBudget {
+					budgetExceeded = true
+				} else {
+					failed, msg = evaluateCommitMetadataRule(cr, commits)
+				}
 			}
 		}
 
+		if budgetExceeded {
+			if refProtected && rs.raw.Enforcement == EnforcementActive {
+				result.ProtectedRef = true
+			}
+			recordBudgetExceeded(scope, rs, cr, upd.Ref, refProtected, result)
+			continue
+		}
 		if !failed {
 			recordPass(scope, rs, cr, upd.Ref, result)
 			continue
@@ -286,42 +370,143 @@ func (e *Evaluator) evaluateRefRuleset(
 	return nil
 }
 
-func (e *Evaluator) loadNewCommits(
+func (e *Evaluator) loadNewCommitsPaged(
+	ctx context.Context,
 	upd RefUpdate,
 	reader wasm.ObjectReader,
-	commitCache *map[string][]wasm.CommitMeta,
-) ([]wasm.CommitMeta, error) {
+	commitCache *map[string]cachedCommitWalk,
+) ([]wasm.CommitMeta, bool, error) {
 	key := upd.OldOIDHex + ".." + upd.NewOIDHex
 	if *commitCache != nil {
-		if commits, ok := (*commitCache)[key]; ok {
-			return commits, nil
+		if entry, ok := (*commitCache)[key]; ok {
+			return entry.commits, entry.budgetExceeded, nil
 		}
 	}
+
 	var (
-		commits []wasm.CommitMeta
-		err     error
+		commits        []wasm.CommitMeta
+		budgetExceeded bool
 	)
-	if dual, ok := reader.(wasm.DualHashObjectReader); ok {
+
+	if paged, ok := reader.(wasm.PagedCommitReader); ok {
+		walkCtx, cancel := context.WithTimeout(ctx, e.contentPool.HookBudget())
+		defer cancel()
+
+		pageSize := uint32(defaultCommitPageSize)
+		if e.maxCommitWalkPerRef > 0 && e.maxCommitWalkPerRef < pageSize {
+			pageSize = e.maxCommitWalkPerRef
+		}
+		cursor := ""
+		for {
+			page, err := paged.ListNewCommitsPaged(walkCtx, upd.OldOIDHex, upd.NewOIDHex, cursor, pageSize)
+			if err != nil {
+				if isBudgetExceededErr(walkCtx, err) {
+					budgetExceeded = true
+					break
+				}
+				return nil, false, err
+			}
+			commits = append(commits, page.Commits...)
+			if !page.HasMore || page.NextCursor == "" {
+				break
+			}
+			cursor = page.NextCursor
+		}
+	} else if dual, ok := reader.(wasm.DualHashObjectReader); ok {
+		var err error
 		commits, err = dual.ListNewCommitsByHex(upd.OldOIDHex, upd.NewOIDHex, e.maxCommitWalkPerRef)
+		if err != nil {
+			if isBudgetExceededErr(ctx, err) {
+				budgetExceeded = true
+			} else {
+				return nil, false, err
+			}
+		}
 	} else {
-		return nil, nil
+		return nil, false, nil
 	}
-	if err != nil {
-		return nil, err
-	}
+
 	if *commitCache == nil {
-		*commitCache = make(map[string][]wasm.CommitMeta, 2)
+		*commitCache = make(map[string]cachedCommitWalk, 2)
 	}
-	(*commitCache)[key] = commits
-	return commits, nil
+	(*commitCache)[key] = cachedCommitWalk{commits: commits, budgetExceeded: budgetExceeded}
+	return commits, budgetExceeded, nil
 }
 
-func (e *Evaluator) evaluateCommitRule(
-	ctx context.Context,
-	cr compiledRule,
-	commits []wasm.CommitMeta,
-	reader wasm.ObjectReader,
-) (bool, string) {
+func (e *Evaluator) evaluateTagSignature(ctx context.Context, tagOIDHex string, reader wasm.ObjectReader) (failed, budgetExceeded bool, msg string) {
+	sigReader, ok := reader.(wasm.SignatureStatusReader)
+	if !ok || sigReader == nil {
+		return true, false, "tag signature verification unavailable (fail closed)"
+	}
+	poolCtx, cancel := context.WithTimeout(ctx, e.contentPool.EffectiveContentBudget(0))
+	defer cancel()
+
+	if err := e.contentPool.Acquire(poolCtx); err != nil {
+		if isBudgetExceededErr(poolCtx, err) {
+			return false, true, ""
+		}
+		return true, false, fmt.Sprintf("tag %s signature verification pool error: %v", tagOIDHex, err)
+	}
+	sigRes, err := sigReader.GetSignatureStatus(poolCtx, tagOIDHex)
+	e.contentPool.Release()
+
+	if err != nil {
+		if isBudgetExceededErr(poolCtx, err) {
+			return false, true, ""
+		}
+		return true, false, fmt.Sprintf("tag %s signature verification error: %v", tagOIDHex, err)
+	}
+	if sigRes.Status == wasm.SignatureUnknown && isBudgetExceededErr(poolCtx, poolCtx.Err()) {
+		return false, true, ""
+	}
+	if sigRes.Status != wasm.SignatureVerified {
+		return true, false, fmt.Sprintf("tag %s signature status %s (VERIFIED required)", tagOIDHex, sigRes.Status)
+	}
+	return false, false, ""
+}
+
+func (e *Evaluator) evaluateCommitSignatures(ctx context.Context, commits []wasm.CommitMeta, reader wasm.ObjectReader) (failed, budgetExceeded bool, msg string) {
+	if len(commits) == 0 {
+		return false, false, ""
+	}
+	sigReader, ok := reader.(wasm.SignatureStatusReader)
+	if !ok || sigReader == nil {
+		return true, false, "commit signature verification unavailable (fail closed)"
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, e.contentPool.EffectiveContentBudget(0))
+	defer cancel()
+
+	results := make([]wasm.SignatureResult, len(commits))
+	err := e.contentPool.RunBatch(runCtx, len(commits), func(workerCtx context.Context, idx int) error {
+		sigRes, err := sigReader.GetSignatureStatus(workerCtx, commits[idx].EffectiveOIDHex())
+		if err != nil {
+			return err
+		}
+		results[idx] = sigRes
+		if workerCtx.Err() != nil {
+			return workerCtx.Err()
+		}
+		return nil
+	})
+	if err != nil {
+		if isBudgetExceededErr(runCtx, err) {
+			return false, true, ""
+		}
+		return true, false, fmt.Sprintf("commit signature verification error: %v", err)
+	}
+	for i, sigRes := range results {
+		if sigRes.Status == wasm.SignatureUnknown && isBudgetExceededErr(runCtx, runCtx.Err()) {
+			return false, true, ""
+		}
+		if sigRes.Status != wasm.SignatureVerified {
+			return true, false, fmt.Sprintf("commit %s signature status %s (VERIFIED required)", commits[i].EffectiveOIDHex(), sigRes.Status)
+		}
+	}
+	return false, false, ""
+}
+
+func evaluateCommitMetadataRule(cr compiledRule, commits []wasm.CommitMeta) (bool, string) {
 	switch cr.raw.Type {
 	case RuleRequiredLinearHistory:
 		for _, c := range commits {
@@ -353,28 +538,79 @@ func (e *Evaluator) evaluateCommitRule(
 				return true, fmt.Sprintf("commit %s committer email %q violates rule %s", c.EffectiveOIDHex(), c.Committer.Email, cr.raw.RuleID)
 			}
 		}
-	case RuleRequiredSignatures:
-		sigReader, ok := reader.(wasm.SignatureStatusReader)
-		if !ok || sigReader == nil {
-			return true, "commit signature verification unavailable (fail closed)"
-		}
-		for _, c := range commits {
-			if err := e.contentPool.Acquire(ctx); err != nil {
-				return true, fmt.Sprintf("commit %s signature verification pool error: %v", c.EffectiveOIDHex(), err)
-			}
-			poolCtx, cancel := context.WithTimeout(ctx, e.contentPool.EffectiveContentBudget(0))
-			sigRes, err := sigReader.GetSignatureStatus(poolCtx, c.EffectiveOIDHex())
-			cancel()
-			e.contentPool.Release()
-			if err != nil {
-				return true, fmt.Sprintf("commit %s signature verification error: %v", c.EffectiveOIDHex(), err)
-			}
-			if sigRes.Status != wasm.SignatureVerified {
-				return true, fmt.Sprintf("commit %s signature status %s (VERIFIED required)", c.EffectiveOIDHex(), sigRes.Status)
-			}
-		}
 	}
 	return false, ""
+}
+
+func isBudgetExceededErr(ctx context.Context, err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, wasm.ErrInlineEvaluationBudgetExceeded) {
+		return true
+	}
+	return ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)
+}
+
+func recordBudgetExceeded(scope ScopeKey, rs *compiledRuleset, cr compiledRule, ref string, isProtectedRef bool, result *EvalResult) {
+	msg := wasm.ErrInlineEvaluationBudgetExceeded.Error()
+	if rs.raw.Enforcement == EnforcementEvaluate {
+		result.ShadowOutcomes = append(result.ShadowOutcomes, RuleOutcome{
+			ScopeType:     scope.ScopeType,
+			ScopeID:       scope.ScopeID,
+			RulesetID:     rs.raw.RulesetID,
+			PolicyVersion: rs.raw.PolicyVersion,
+			Enforcement:   rs.raw.Enforcement,
+			RuleID:        cr.raw.RuleID,
+			RuleType:      cr.raw.Type,
+			Ref:           ref,
+			Result:        RuleResultEvaluateFailed,
+			Message:       msg,
+		})
+		return
+	}
+	if isProtectedRef {
+		result.Allowed = false
+		if result.RejectedBy == "" {
+			result.RejectedBy = fmt.Sprintf("%s/%s", rs.raw.RulesetID, cr.raw.RuleID)
+			result.Message = msg
+		}
+		result.RuleOutcomes = append(result.RuleOutcomes, RuleOutcome{
+			ScopeType:     scope.ScopeType,
+			ScopeID:       scope.ScopeID,
+			RulesetID:     rs.raw.RulesetID,
+			PolicyVersion: rs.raw.PolicyVersion,
+			Enforcement:   rs.raw.Enforcement,
+			RuleID:        cr.raw.RuleID,
+			RuleType:      cr.raw.Type,
+			Ref:           ref,
+			Result:        RuleResultFail,
+			Message:       msg,
+		})
+		return
+	}
+	appendUniqueDeferredRuleID(result, cr.raw.RuleID)
+	result.RuleOutcomes = append(result.RuleOutcomes, RuleOutcome{
+		ScopeType:     scope.ScopeType,
+		ScopeID:       scope.ScopeID,
+		RulesetID:     rs.raw.RulesetID,
+		PolicyVersion: rs.raw.PolicyVersion,
+		Enforcement:   rs.raw.Enforcement,
+		RuleID:        cr.raw.RuleID,
+		RuleType:      cr.raw.Type,
+		Ref:           ref,
+		Result:        RuleResultDeferred,
+		Message:       "deferred: inline evaluation budget exceeded on unprotected ref",
+	})
+}
+
+func appendUniqueDeferredRuleID(result *EvalResult, ruleID string) {
+	if ruleID == "" {
+		return
+	}
+	for _, existing := range result.DeferredRuleIDs {
+		if existing == ruleID {
+			return
+		}
+	}
+	result.DeferredRuleIDs = append(result.DeferredRuleIDs, ruleID)
 }
 
 func recordPass(scope ScopeKey, rs *compiledRuleset, cr compiledRule, ref string, result *EvalResult) {

@@ -56,6 +56,7 @@ type ReceivePackConfig struct {
 	LeaseRefresher          *LeaseRefresher
 	HookEngine              HookEvaluator
 	VerdictOutbox           *VerdictOutbox
+	SignatureVerifier       *wasm.SignatureVerifier
 	PrincipalClaimsVerifier PrincipalClaimsVerifier
 	RequirePrincipalClaims  bool
 	ThinCompleter           pack.ThinPackCompleter
@@ -75,6 +76,7 @@ type ReceivePackHandler struct {
 	leaseRefresher          *LeaseRefresher
 	hookEngine              HookEvaluator
 	verdictOutbox           *VerdictOutbox
+	sigVerifier             *wasm.SignatureVerifier
 	principalClaimsVerifier PrincipalClaimsVerifier
 	requirePrincipalClaims  bool
 	thinCompleter           pack.ThinPackCompleter
@@ -128,6 +130,7 @@ func NewReceivePackHandler(cfg ReceivePackConfig) (*ReceivePackHandler, error) {
 		leaseRefresher:          cfg.LeaseRefresher,
 		hookEngine:              cfg.HookEngine,
 		verdictOutbox:           cfg.VerdictOutbox,
+		sigVerifier:             cfg.SignatureVerifier,
 		principalClaimsVerifier: cfg.PrincipalClaimsVerifier,
 		requirePrincipalClaims:  cfg.RequirePrincipalClaims,
 		thinCompleter:           completer,
@@ -352,9 +355,10 @@ func (h *ReceivePackHandler) HandleReceivePack(ctx context.Context, meta rpc.Req
 
 	// 7. Overlap S3 PutPack (Goroutine A) and Tier 1 Wasm Hooks (Goroutine B).
 	coord := &pushOverlapCoordinator{
-		packs:      h.packs,
-		hookEngine: h.hookEngine,
-		tracer:     h.tracer,
+		packs:       h.packs,
+		hookEngine:  h.hookEngine,
+		sigVerifier: h.sigVerifier,
+		tracer:      h.tracer,
 	}
 	overlapRes := coord.Execute(ctx, pushOverlapRequest{
 		Repo:          repo,
@@ -703,9 +707,10 @@ type pushOverlapResult struct {
 // pushOverlapCoordinator implements the GoF Coordinator pattern for structured
 // concurrent execution of S3 PutPack and Tier 1 synchronous Wasm hook evaluation.
 type pushOverlapCoordinator struct {
-	packs      PackPutter
-	hookEngine HookEvaluator
-	tracer     trace.Tracer
+	packs       PackPutter
+	hookEngine  HookEvaluator
+	sigVerifier *wasm.SignatureVerifier
+	tracer      trace.Tracer
 }
 
 func (c *pushOverlapCoordinator) Execute(ctx context.Context, req pushOverlapRequest) pushOverlapResult {
@@ -765,7 +770,7 @@ func (c *pushOverlapCoordinator) Execute(ctx context.Context, req pushOverlapReq
 			})
 			var reader wasm.ObjectReader
 			if req.PackReader != nil {
-				reader = NewPackObjectReaderAdapter(req.PackReader)
+				reader = NewPackObjectReaderAdapterWithSignatures(req.PackReader, c.sigVerifier, string(req.Repo.TenantID))
 			}
 
 			pipeRes, err := c.hookEngine.EvaluatePush(hookCtx, pushCtx, reader)

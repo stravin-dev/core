@@ -701,3 +701,97 @@ func TestSignatureVerifierRealOpenPGPArmoredPackets(t *testing.T) {
 		}
 	})
 }
+
+func TestSignatureVerifierAnnotatedTagSSHAndGPG(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("NewSignerFromKey: %v", err)
+	}
+	fp := ssh.FingerprintSHA256(signer.PublicKey())
+	targetCommitOID := strings.Repeat("a", 40)
+	tagOID := strings.Repeat("b", 40)
+
+	tagPayload := fmt.Sprintf("object %s\ntype commit\ntag v1.2.3\ntagger Release Bot <rel@acme.io> 1700000000 +0000\n\nRelease v1.2.3\n", targetCommitOID)
+	sshArmor := createSSHSIGArmor(t, signer, "git", []byte(tagPayload))
+	signedTag := []byte(tagPayload + sshArmor + "\n")
+
+	if !HasTagSignature(signedTag) {
+		t.Fatal("HasTagSignature(signedTag) = false, want true")
+	}
+	if HasTagSignature([]byte(tagPayload)) {
+		t.Fatal("HasTagSignature(unsignedTag) = true, want false")
+	}
+	gotTarget, gotType, ok := ParseTagTarget(signedTag)
+	if !ok || gotTarget != targetCommitOID || gotType != "commit" {
+		t.Fatalf("ParseTagTarget() = (%q, %q, %v), want (%q, commit, true)", gotTarget, gotType, ok, targetCommitOID)
+	}
+
+	resolver := &stubSigningKeyResolver{
+		keys: map[string]SigningKey{
+			"acme:" + fp: {
+				TenantID:       "acme",
+				KeyFingerprint: fp,
+				KeyType:        "ssh",
+				PublicKey:      string(ssh.MarshalAuthorizedKey(signer.PublicKey())),
+				PrincipalID:    "usr_release",
+			},
+			"acme:GPG-TAG-KEY": {
+				TenantID:       "acme",
+				KeyFingerprint: "GPG-TAG-KEY",
+				KeyType:        "gpg",
+				PublicKey:      "-----BEGIN PGP PUBLIC KEY BLOCK-----\npub\n-----END PGP PUBLIC KEY BLOCK-----",
+				PrincipalID:    "usr_gpg_release",
+			},
+		},
+	}
+	verifier := NewSignatureVerifier(SignatureVerifierConfig{
+		Resolver:    resolver,
+		PGPVerifier: PGPVerifierFunc(func(_, _, _ string) (bool, error) { return true, nil }),
+	})
+
+	// 1. Valid SSH-signed annotated tag verifies and memoizes.
+	res1 := verifier.VerifyTag(context.Background(), "acme", tagOID, signedTag)
+	if res1.Status != SignatureVerified || res1.PrincipalID != "usr_release" || res1.KeyType != "ssh" {
+		t.Fatalf("VerifyTag(ssh) = %+v, want VERIFIED", res1)
+	}
+	res2 := verifier.VerifyTag(context.Background(), "acme", tagOID, signedTag)
+	if res2.Status != SignatureVerified || resolver.calls.Load() != 1 {
+		t.Fatalf("VerifyTag(memoized) = %+v calls=%d, want VERIFIED with 1 resolve call", res2, resolver.calls.Load())
+	}
+
+	// 2. Tampered annotated tag payload fails verification.
+	tampered := bytes.Replace(signedTag, []byte("Release v1.2.3"), []byte("Release v9.9.9"), 1)
+	resTampered := verifier.VerifyTag(context.Background(), "acme", strings.Repeat("c", 40), tampered)
+	if resTampered.Status != SignatureUnverified {
+		t.Fatalf("VerifyTag(tampered) = %+v, want UNVERIFIED", resTampered)
+	}
+
+	// 3. Unsigned annotated tag returns UNVERIFIED.
+	resUnsigned := verifier.VerifyTag(context.Background(), "acme", strings.Repeat("d", 40), []byte(tagPayload))
+	if resUnsigned.Status != SignatureUnverified {
+		t.Fatalf("VerifyTag(unsigned) = %+v, want UNVERIFIED", resUnsigned)
+	}
+
+	// 4. Valid GPG-signed annotated tag verifies.
+	gpgSignedTag := []byte(tagPayload + "-----BEGIN PGP SIGNATURE-----\nKeyID: GPG-TAG-KEY\n\nsigdata\n-----END PGP SIGNATURE-----\n")
+	resGPG := verifier.VerifyTag(context.Background(), "acme", strings.Repeat("e", 40), gpgSignedTag)
+	if resGPG.Status != SignatureVerified || resGPG.PrincipalID != "usr_gpg_release" || resGPG.KeyType != "gpg" {
+		t.Fatalf("VerifyTag(gpg) = %+v, want VERIFIED", resGPG)
+	}
+
+	// 5. Revoked key invalidates tag verification.
+	verifier.RevokeKey("acme", fp)
+	resolver.mu.Lock()
+	k := resolver.keys["acme:"+fp]
+	k.Revoked = true
+	resolver.keys["acme:"+fp] = k
+	resolver.mu.Unlock()
+	resRevoked := verifier.VerifyTag(context.Background(), "acme", tagOID, signedTag)
+	if resRevoked.Status != SignatureUnverified {
+		t.Fatalf("VerifyTag(revoked) = %+v, want UNVERIFIED", resRevoked)
+	}
+}

@@ -79,6 +79,7 @@ type GitDataServerConfig struct {
 	LeaseRefresher      *LeaseRefresher
 	HookEngine          HookEvaluator
 	VerdictOutbox       *VerdictOutbox
+	SignatureVerifier   *wasm.SignatureVerifier
 	ScopedTokenVerifier PrincipalClaimsVerifier
 	MergeTokenVerifier  MergeTokenVerifier
 	ProtectedRefs       ProtectedRefChecker
@@ -101,6 +102,7 @@ type GitDataServer struct {
 	leaseRefresher      *LeaseRefresher
 	hookEngine          HookEvaluator
 	verdictOutbox       *VerdictOutbox
+	sigVerifier         *wasm.SignatureVerifier
 	scopedTokenVerifier PrincipalClaimsVerifier
 	mergeTokenVerifier  MergeTokenVerifier
 	protectedRefs       ProtectedRefChecker
@@ -147,6 +149,7 @@ func NewGitDataServer(cfg GitDataServerConfig) (*GitDataServer, error) {
 		leaseRefresher:      cfg.LeaseRefresher,
 		hookEngine:          cfg.HookEngine,
 		verdictOutbox:       cfg.VerdictOutbox,
+		sigVerifier:         cfg.SignatureVerifier,
 		scopedTokenVerifier: cfg.ScopedTokenVerifier,
 		mergeTokenVerifier:  cfg.MergeTokenVerifier,
 		protectedRefs:       cfg.ProtectedRefs,

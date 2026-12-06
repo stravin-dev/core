@@ -175,7 +175,7 @@ func (s *GitDataServer) handleCreateCommitAndUpdateRef(
 		Operation: wasm.OperationWebCommit,
 		Updates:   cmds,
 	})
-	hookRes, err := evaluateRefWriteHooks(ctx, s.hookEngine, s.verdictOutbox, repoKey, repoMeta, traceParent, pushCtx, NewPackObjectReaderAdapter(packReader))
+	hookRes, err := evaluateRefWriteHooks(ctx, s.hookEngine, s.verdictOutbox, repoKey, repoMeta, traceParent, pushCtx, NewPackObjectReaderAdapterWithSignatures(packReader, s.sigVerifier, string(repoKey.TenantID)))
 	if err != nil {
 		return nil, err
 	}
