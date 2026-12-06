@@ -76,6 +76,32 @@ type DualHashObjectReader interface {
 	ReadBlobChunkByHex(blobOIDHex string, offset uint64, maxBytes uint32) ([]byte, error)
 }
 
+// CommitPage holds a cursor-paged batch of commits returned by list_new_commits_v3.
+type CommitPage struct {
+	Commits    []CommitMeta
+	NextCursor string
+	HasMore    bool
+}
+
+// NewObjectReader is an optional extension of ObjectReader for HookHostABI v3
+// new-object streaming and cursor-paged enumeration.
+type NewObjectReader interface {
+	WalkNewObjects(ctx context.Context, fn func(NewObjectEntry) error) error
+	ListNewObjects(ctx context.Context, cursor string, limit uint32) (NewObjectPage, error)
+}
+
+// PagedCommitReader is an optional extension of ObjectReader for HookHostABI v3
+// cursor-paged commit walks past the v2 1,000-commit cap.
+type PagedCommitReader interface {
+	ListNewCommitsPaged(ctx context.Context, oldOIDHex, newOIDHex, cursor string, limit uint32) (CommitPage, error)
+}
+
+// SignatureStatusReader is an optional extension of ObjectReader for HookHostABI v3
+// native commit signature verification.
+type SignatureStatusReader interface {
+	GetSignatureStatus(ctx context.Context, commitOIDHex string) (SignatureResult, error)
+}
+
 // FailMode controls whether a hook runtime failure blocks or warns on a push.
 type FailMode string
 
@@ -285,6 +311,7 @@ type EngineConfig struct {
 	MaxCommitsWalked     uint32
 	MaxBlobBytesRead     uint64
 	MaxHostCalls         uint32
+	ContentPool          *ContentPool
 	Logger               *slog.Logger
 }
 

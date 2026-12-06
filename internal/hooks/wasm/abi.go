@@ -17,6 +17,7 @@ const (
 	abiErrGeneric          = int32(-1)
 	abiErrBufTooSmall      = int32(-2)
 	abiErrBudgetExceeded   = int32(-3)
+	abiErrNotSupported     = int32(-4)
 	verdictDecisionAllow   = uint32(0)
 	verdictDecisionReject  = uint32(1)
 	verdictDecisionJSON    = uint32(2)
@@ -274,8 +275,9 @@ func decodeSHA1Hex(s string) ([20]byte, error) {
 }
 
 type invocationState struct {
-	pushCtx PushContext
-	reader  *budgetedObjectReader
+	pushCtx     PushContext
+	reader      *budgetedObjectReader
+	contentPool *ContentPool
 
 	mu         sync.Mutex
 	verdictSet bool
@@ -356,6 +358,21 @@ func registerHostABI(ctx context.Context, rt wazero.Runtime) error {
 		NewFunctionBuilder().
 		WithFunc(hostReadBlobChunkV2).
 		Export("read_blob_chunk_v2").
+		NewFunctionBuilder().
+		WithFunc(hostListNewObjectsV3).
+		Export("list_new_objects_v3").
+		NewFunctionBuilder().
+		WithFunc(hostEvaluateContentRulesV3).
+		Export("evaluate_content_rules_v3").
+		NewFunctionBuilder().
+		WithFunc(hostDiffTreeV3).
+		Export("diff_tree_v3").
+		NewFunctionBuilder().
+		WithFunc(hostListNewCommitsV3).
+		Export("list_new_commits_v3").
+		NewFunctionBuilder().
+		WithFunc(hostGetSignatureStatusV3).
+		Export("get_signature_status_v3").
 		NewFunctionBuilder().
 		WithFunc(hostSetVerdict).
 		Export("set_verdict").
