@@ -1,3 +1,13 @@
+# [1.23.0](https://github.com/stravin-dev/core/compare/v1.22.0...v1.23.0) (2026-12-06)
+
+
+### Features
+
+* **edge:** algorithm-agile JWKS verifier registry (RFC 9864 AKP) ([#222](https://github.com/stravin-dev/core/issues/222)) ([d6ffb47](https://github.com/stravin-dev/core/commit/d6ffb471a213aeba26aed91a6516be59e1199924))
+* **edge:** refactor JWKS verifier for algorithm-agile JWT verification (RFC 9864 AKP) ([ed73a1a](https://github.com/stravin-dev/core/commit/ed73a1a1505297340a2a6ce9b51f3f6414b5cfdf))
+* **security:** pin hybrid PQC KEX (TLS 1.3 + SSH) and support multiple SSH host keys ([#221](https://github.com/stravin-dev/core/issues/221)) ([38ca5ca](https://github.com/stravin-dev/core/commit/38ca5ca19b86697f140871c72fe6d47bc4eb7133))
+* **security:** pin hybrid PQC KEX for TLS 1.3 and SSH and support multiple SSH host keys ([#219](https://github.com/stravin-dev/core/issues/219)) ([157c57d](https://github.com/stravin-dev/core/commit/157c57d528aca18cf4b26dce8c15595883af49d7))
+
 # [1.22.0](https://github.com/stravin-dev/core/compare/v1.21.0...v1.22.0) (2026-11-29)
 
 
