@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -34,6 +35,8 @@ const (
 	GitDataMergeRefsMethod = "/" + GitDataServiceName + "/MergeRefs"
 	// GitDataDeleteRefMethod is the full gRPC method path for DeleteRef.
 	GitDataDeleteRefMethod = "/" + GitDataServiceName + "/DeleteRef"
+	// GitDataCreateCommitAndUpdateRefMethod is the full gRPC method path for CreateCommitAndUpdateRef.
+	GitDataCreateCommitAndUpdateRefMethod = "/" + GitDataServiceName + "/CreateCommitAndUpdateRef"
 	// GitDataCodecName is the registered gRPC codec name for GitData JSON messages.
 	GitDataCodecName = "stravin-gitdata"
 
@@ -303,6 +306,37 @@ type DeleteRefResponse struct {
 	PreviousOID string `json:"previous_oid"`
 }
 
+// CommitFileChange describes a file addition, modification, or deletion in CreateCommitAndUpdateRef.
+type CommitFileChange struct {
+	Path    string `json:"path"`
+	Content []byte `json:"content,omitempty"`
+	Delete  bool   `json:"delete,omitempty"`
+	Mode    string `json:"mode,omitempty"` // optional "100644" (default) or "100755"
+}
+
+// CreateCommitAndUpdateRefRequest creates a new commit on top of an existing ref
+// (or as a new branch) and atomically advances the ref via Ref-CAS.
+type CreateCommitAndUpdateRefRequest struct {
+	TenantID       string             `json:"tenant_id"`
+	RepoID         string             `json:"repo_id"`
+	RefName        string             `json:"ref_name"`
+	ExpectedOldOID string             `json:"expected_old_oid,omitempty"`
+	AuthorName     string             `json:"author_name,omitempty"`
+	AuthorEmail    string             `json:"author_email,omitempty"`
+	CommitterName  string             `json:"committer_name,omitempty"`
+	CommitterEmail string             `json:"committer_email,omitempty"`
+	CommitMessage  string             `json:"commit_message"`
+	Files          []CommitFileChange `json:"files"`
+}
+
+// CreateCommitAndUpdateRefResponse returns the created commit OID, tree OID, and updated ref.
+type CreateCommitAndUpdateRefResponse struct {
+	RefName        string `json:"ref_name"`
+	CommitOID      string `json:"commit_oid"`
+	TreeOID        string `json:"tree_oid"`
+	PreviousOldOID string `json:"previous_old_oid"`
+}
+
 // GitDataBlobStream is the server-side stream for GetBlob responses.
 type GitDataBlobStream interface {
 	Send(*BlobChunk) error
@@ -325,6 +359,7 @@ type GitDataHandler interface {
 	InitRepo(ctx context.Context, req *InitRepoRequest) (*InitRepoResponse, error)
 	MergeRefs(ctx context.Context, req *MergeRefsRequest) (*MergeRefsResponse, error)
 	DeleteRef(ctx context.Context, req *DeleteRefRequest) (*DeleteRefResponse, error)
+	CreateCommitAndUpdateRef(ctx context.Context, req *CreateCommitAndUpdateRefRequest) (*CreateCommitAndUpdateRefResponse, error)
 }
 
 // GitDataClient invokes GitData RPCs on stravin-node.
@@ -337,6 +372,16 @@ type GitDataClient interface {
 	InitRepo(ctx context.Context, req *InitRepoRequest, opts ...grpc.CallOption) (*InitRepoResponse, error)
 	MergeRefs(ctx context.Context, req *MergeRefsRequest, opts ...grpc.CallOption) (*MergeRefsResponse, error)
 	DeleteRef(ctx context.Context, req *DeleteRefRequest, opts ...grpc.CallOption) (*DeleteRefResponse, error)
+	CreateCommitAndUpdateRef(ctx context.Context, req *CreateCommitAndUpdateRefRequest, opts ...grpc.CallOption) (*CreateCommitAndUpdateRefResponse, error)
+}
+
+// ActorIDFromContext returns the trimmed x-stravin-actor-id incoming metadata header, if present.
+func ActorIDFromContext(ctx context.Context) string {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(firstValue(md, HeaderActorID))
 }
 
 // InjectGitDataMetadata validates tenantID and repoID and attaches routing headers
@@ -434,6 +479,10 @@ func RegisterGitDataServer(s grpc.ServiceRegistrar, h GitDataHandler) {
 			{
 				MethodName: "DeleteRef",
 				Handler:    gitDataDeleteRefHandler,
+			},
+			{
+				MethodName: "CreateCommitAndUpdateRef",
+				Handler:    gitDataCreateCommitAndUpdateRefHandler,
 			},
 		},
 		Streams: []grpc.StreamDesc{
@@ -608,6 +657,29 @@ func gitDataDeleteRefHandler(srv any, ctx context.Context, dec func(any) error, 
 	return interceptor(ctx, in, info, invoke)
 }
 
+func gitDataCreateCommitAndUpdateRefHandler(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+	in := new(CreateCommitAndUpdateRefRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	invoke := func(callCtx context.Context, req any) (any, error) {
+		r := req.(*CreateCommitAndUpdateRefRequest)
+		authedCtx, _, err := AuthorizeGitDataContext(callCtx, r.TenantID, r.RepoID)
+		if err != nil {
+			return nil, err
+		}
+		return srv.(GitDataHandler).CreateCommitAndUpdateRef(authedCtx, r)
+	}
+	if interceptor == nil {
+		return invoke(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: GitDataCreateCommitAndUpdateRefMethod,
+	}
+	return interceptor(ctx, in, info, invoke)
+}
+
 func gitDataGetBlobHandler(srv any, stream grpc.ServerStream) error {
 	in := new(GetBlobRequest)
 	if err := stream.RecvMsg(in); err != nil {
@@ -766,6 +838,22 @@ func (c *grpcGitDataClient) DeleteRef(ctx context.Context, req *DeleteRefRequest
 	out := new(DeleteRefResponse)
 	callOpts := append([]grpc.CallOption{grpc.ForceCodec(GitDataCodec())}, opts...)
 	if err := c.cc.Invoke(outCtx, GitDataDeleteRefMethod, req, out, callOpts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *grpcGitDataClient) CreateCommitAndUpdateRef(ctx context.Context, req *CreateCommitAndUpdateRefRequest, opts ...grpc.CallOption) (*CreateCommitAndUpdateRefResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "rpc: CreateCommitAndUpdateRef request is nil")
+	}
+	outCtx, err := ensureGitDataOutgoingMetadata(ctx, req.TenantID, req.RepoID)
+	if err != nil {
+		return nil, err
+	}
+	out := new(CreateCommitAndUpdateRefResponse)
+	callOpts := append([]grpc.CallOption{grpc.ForceCodec(GitDataCodec())}, opts...)
+	if err := c.cc.Invoke(outCtx, GitDataCreateCommitAndUpdateRefMethod, req, out, callOpts...); err != nil {
 		return nil, err
 	}
 	return out, nil

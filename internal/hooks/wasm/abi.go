@@ -303,12 +303,15 @@ type wireRefUpdate struct {
 }
 
 type wirePushContext struct {
-	TenantID     string          `json:"tenant_id"`
-	RepoID       string          `json:"repo_id"`
-	OrgID        string          `json:"org_id,omitempty"`
-	ActorID      string          `json:"actor_id,omitempty"`
-	ObjectFormat string          `json:"object_format,omitempty"`
-	Updates      []wireRefUpdate `json:"updates"`
+	TenantID          string             `json:"tenant_id"`
+	RepoID            string             `json:"repo_id"`
+	OrgID             string             `json:"org_id,omitempty"`
+	AncestorOrgIDs    []string           `json:"ancestor_org_ids,omitempty"`
+	ActorID           string             `json:"actor_id,omitempty"`
+	Operation         string             `json:"operation,omitempty"`
+	ObjectFormat      string             `json:"object_format,omitempty"`
+	GateAuthorization *GateAuthorization `json:"gate_authorization,omitempty"`
+	Updates           []wireRefUpdate    `json:"updates"`
 }
 
 type wireCommitMeta struct {
@@ -443,12 +446,15 @@ func hostGetPushContext(ctx context.Context, mod api.Module, outPtr, outCap uint
 	}
 
 	wire := wirePushContext{
-		TenantID:     st.pushCtx.TenantID,
-		RepoID:       st.pushCtx.RepoID,
-		OrgID:        st.pushCtx.OrgID,
-		ActorID:      st.pushCtx.ActorID,
-		ObjectFormat: st.pushCtx.EffectiveObjectFormat(),
-		Updates:      make([]wireRefUpdate, 0, len(st.pushCtx.Updates)),
+		TenantID:          st.pushCtx.TenantID,
+		RepoID:            st.pushCtx.RepoID,
+		OrgID:             st.pushCtx.EffectiveDirectOrgID(),
+		AncestorOrgIDs:    st.pushCtx.EffectiveAncestorOrgIDs(),
+		ActorID:           st.pushCtx.ActorID,
+		Operation:         st.pushCtx.Operation,
+		ObjectFormat:      st.pushCtx.EffectiveObjectFormat(),
+		GateAuthorization: st.pushCtx.GateAuthorization,
+		Updates:           make([]wireRefUpdate, 0, len(st.pushCtx.Updates)),
 	}
 	for _, u := range st.pushCtx.Updates {
 		wire.Updates = append(wire.Updates, wireRefUpdate{

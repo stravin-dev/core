@@ -273,17 +273,17 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 	}
 	defer materializer.Close()
 
+	hookEngine := wasm.NewEngine(
+		NewS3WasmLoader(s3Store),
+		NewDDBHookConfigStore(ddbRepo),
+		wasm.EngineConfig{Logger: logger},
+	)
+	defer func() {
+		_ = hookEngine.Close(context.Background())
+	}()
+
 	writeHandler := cfg.WriteHandler
 	if writeHandler == nil {
-		hookEngine := wasm.NewEngine(
-			NewS3WasmLoader(s3Store),
-			NewDDBHookConfigStore(ddbRepo),
-			wasm.EngineConfig{Logger: logger},
-		)
-		defer func() {
-			_ = hookEngine.Close(context.Background())
-		}()
-
 		writeHandler, err = NewReceivePackHandler(ReceivePackConfig{
 			Materializer:   materializer,
 			Cache:          nvmeCache,
@@ -326,6 +326,7 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 		Committer:      ddbRepo,
 		MetaUpdater:    ddbRepo,
 		LeaseRefresher: refresher,
+		HookEngine:     hookEngine,
 		Telemetry:      tp,
 		Metrics:        metrics,
 		Logger:         logger,
@@ -333,6 +334,20 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 	})
 	if err != nil {
 		return fmt.Errorf("node: init gitdata server: %w", err)
+	}
+
+	gateOpsSrv, err := NewGateOpsServer(GateOpsServerConfig{
+		Materializer:   materializer,
+		Committer:      ddbRepo,
+		LeaseRefresher: refresher,
+		HookEngine:     hookEngine,
+		Telemetry:      tp,
+		Metrics:        metrics,
+		Logger:         logger,
+		Region:         string(cfg.Region),
+	})
+	if err != nil {
+		return fmt.Errorf("node: init gateops server: %w", err)
 	}
 
 	grpcLn, err := net.Listen("tcp", cfg.GRPCAddr)
@@ -348,6 +363,7 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 	grpcSrv := grpc.NewServer(grpcOpts...)
 	rpc.RegisterGitWireServer(grpcSrv, nodeSrv)
 	rpc.RegisterGitDataServer(grpcSrv, gitDataSrv)
+	rpc.RegisterGateOpsServer(grpcSrv, gateOpsSrv)
 
 	probes := cfg.Probes
 	if probes == nil {

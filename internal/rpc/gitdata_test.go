@@ -176,6 +176,20 @@ func (h *fakeGitDataHandler) DeleteRef(ctx context.Context, req *rpc.DeleteRefRe
 	}, nil
 }
 
+func (h *fakeGitDataHandler) CreateCommitAndUpdateRef(ctx context.Context, req *rpc.CreateCommitAndUpdateRefRequest) (*rpc.CreateCommitAndUpdateRefResponse, error) {
+	rk, err := tenant.RequireRepoKey(ctx)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	h.gotRepoKey = rk
+	return &rpc.CreateCommitAndUpdateRefResponse{
+		RefName:        req.RefName,
+		CommitOID:      "3333333333333333333333333333333333333333",
+		TreeOID:        "4444444444444444444444444444444444444444",
+		PreviousOldOID: req.ExpectedOldOID,
+	}, nil
+}
+
 func startGitDataTestServer(t *testing.T, handler rpc.GitDataHandler, opts ...grpc.ServerOption) (rpc.GitDataClient, *grpc.ClientConn) {
 	t.Helper()
 	lis := bufconn.Listen(1024 * 1024)

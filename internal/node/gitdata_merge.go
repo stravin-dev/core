@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"stravin.dev/core/internal/gitexec"
+	"stravin.dev/core/internal/hooks/wasm"
 	"stravin.dev/core/internal/lease"
 	"stravin.dev/core/internal/pack"
 	"stravin.dev/core/internal/rpc"
@@ -136,23 +137,6 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 		commitEpoch = repoMeta.FailoverEpoch
 	}
 
-	var (
-		packUpload *ddb.PackUpload
-		packSHA256 string
-		idxBytes   []byte
-	)
-	if len(mergeRes.PackBytes) > 0 {
-		packSHA256, idxBytes, err = s.uploadMergePack(ctx, repoKey, objFormat, mergeRes.PackBytes)
-		if err != nil {
-			return nil, err
-		}
-		packUpload = &ddb.PackUpload{
-			PackID:       packSHA256,
-			SizeBytes:    int64(len(mergeRes.PackBytes)),
-			OriginRegion: originRegion,
-		}
-	}
-
 	cmds := make([]ddb.RefUpdate, 0, 2)
 	if mergeRes.MergeCommitOID != baseOID {
 		cmds = append(cmds, ddb.RefUpdate{
@@ -169,7 +153,53 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 		})
 	}
 
+	actorID := rpc.ActorIDFromContext(ctx)
+	if gateErr := validateGateRefWriteAuthorization(cmds, actorID); gateErr != nil {
+		return nil, status.Errorf(codes.PermissionDenied, "gitdata: %v", gateErr)
+	}
+
+	var (
+		packUpload *ddb.PackUpload
+		packSHA256 string
+		idxBytes   []byte
+		packReader *pack.PackReader
+	)
+	if len(mergeRes.PackBytes) > 0 {
+		var parsed *pack.ParsedPack
+		parsed, packSHA256, idxBytes, err = parseAndIndexPackBytes(objFormat, mergeRes.PackBytes)
+		if err != nil {
+			return nil, err
+		}
+		packReader = pack.NewPackReader(parsed, syncRes.Handle.BaseResolver())
+	}
+
 	if len(cmds) > 0 {
+		pushCtx := buildWasmPushContextWithOptions(pushContextOptions{
+			Repo:      repoKey,
+			Meta:      repoMeta,
+			ActorID:   actorID,
+			Operation: wasm.OperationMergeRefs,
+			Updates:   cmds,
+		})
+		var reader wasm.ObjectReader
+		if packReader != nil {
+			reader = NewPackObjectReaderAdapter(packReader)
+		}
+		if err := evaluateRefWriteHooks(ctx, s.hookEngine, pushCtx, reader); err != nil {
+			return nil, err
+		}
+
+		if len(mergeRes.PackBytes) > 0 {
+			if err := s.packs.PutPack(ctx, repoKey, packSHA256, mergeRes.PackBytes, idxBytes); err != nil {
+				return nil, status.Errorf(codes.Internal, "gitdata: s3 put merge pack %s: %v", repoKey, err)
+			}
+			packUpload = &ddb.PackUpload{
+				PackID:       packSHA256,
+				SizeBytes:    int64(len(mergeRes.PackBytes)),
+				OriginRegion: originRegion,
+			}
+		}
+
 		if _, err := s.committer.CommitPush(ctx, ddb.CommitPushInput{
 			Repo:           repoKey,
 			RefShards:      repoMeta.RefShards,
@@ -215,34 +245,27 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 	}, nil
 }
 
-func (s *GitDataServer) uploadMergePack(
-	ctx context.Context,
-	repoKey tenant.RepoKey,
+func parseAndIndexPackBytes(
 	objFormat ddb.ObjectFormat,
 	packBytes []byte,
-) (string, []byte, error) {
+) (*pack.ParsedPack, string, []byte, error) {
 	algo, err := pack.HashAlgorithmForFormat(string(objFormat))
 	if err != nil {
-		return "", nil, status.Errorf(codes.Internal, "gitdata: object format: %v", err)
+		return nil, "", nil, status.Errorf(codes.Internal, "gitdata: object format: %v", err)
 	}
 	parsed, err := pack.Parse(bytes.NewReader(packBytes), pack.ParseOptions{
 		Limits:        pack.DefaultLimits(),
 		HashAlgorithm: algo,
 	})
 	if err != nil {
-		return "", nil, status.Errorf(codes.Internal, "gitdata: parse merge pack: %v", err)
+		return nil, "", nil, status.Errorf(codes.Internal, "gitdata: parse pack: %v", err)
 	}
 	idxBytes, err := pack.BuildIdx(parsed)
 	if err != nil {
-		return "", nil, status.Errorf(codes.Internal, "gitdata: index merge pack: %v", err)
+		return nil, "", nil, status.Errorf(codes.Internal, "gitdata: index pack: %v", err)
 	}
 	packSum := sha256.Sum256(packBytes)
-	packSHA256 := hex.EncodeToString(packSum[:])
-
-	if err := s.packs.PutPack(ctx, repoKey, packSHA256, packBytes, idxBytes); err != nil {
-		return "", nil, status.Errorf(codes.Internal, "gitdata: s3 put merge pack %s: %v", repoKey, err)
-	}
-	return packSHA256, idxBytes, nil
+	return parsed, hex.EncodeToString(packSum[:]), idxBytes, nil
 }
 
 func resolveMergeRefOIDs(refs []ddb.RefState, norm normalizedMergeRefs) (baseOID, headOID string, err error) {
