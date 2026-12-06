@@ -30,6 +30,16 @@ const (
 	DefaultInitialConnWindowSize = 16 << 20
 )
 
+// defaultTLSCurvePreferences pins hybrid post-quantum key exchange (X25519MLKEM768)
+// first for TLS 1.3 handshakes, with classical curves as fallback for peers that do
+// not yet support ML-KEM.
+var defaultTLSCurvePreferences = []tls.CurveID{
+	tls.X25519MLKEM768,
+	tls.X25519,
+	tls.CurveP256,
+	tls.CurveP384,
+}
+
 // TransportConfig configures authentication and TLS/mTLS for the internal GitWire gRPC boundary.
 type TransportConfig struct {
 	Token         string
@@ -157,8 +167,9 @@ func LoadServerTLSCredentials(certFile, keyFile, caFile string) (credentials.Tra
 		return nil, fmt.Errorf("rpc: load server TLS keypair: %w", err)
 	}
 	tlsCfg := &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{cert},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: append([]tls.CurveID(nil), defaultTLSCurvePreferences...),
+		Certificates:     []tls.Certificate{cert},
 	}
 	if caFile != "" {
 		pool, err := loadCertPool(caFile)
@@ -178,8 +189,9 @@ func LoadClientTLSCredentials(certFile, keyFile, caFile, serverName string) (cre
 		return nil, errors.New("rpc: both STRAVIN_GRPC_TLS_CERT and STRAVIN_GRPC_TLS_KEY must be set")
 	}
 	tlsCfg := &tls.Config{
-		MinVersion: tls.VersionTLS13,
-		ServerName: serverName,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: append([]tls.CurveID(nil), defaultTLSCurvePreferences...),
+		ServerName:       serverName,
 	}
 	if caFile != "" {
 		pool, err := loadCertPool(caFile)

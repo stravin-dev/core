@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -19,6 +20,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -474,5 +476,61 @@ func TestTransportOptions_Large256KiBStreaming(t *testing.T) {
 	wantLen := len("ack:") + chunks*len(chunk)
 	if len(got.Data) != wantLen {
 		t.Fatalf("echoed payload len = %d, want %d", len(got.Data), wantLen)
+	}
+}
+
+func TestTLS13_NegotiatesHybridPQCKEX(t *testing.T) {
+	pki := generateTestPKI(t)
+
+	srvCreds, err := rpc.LoadServerTLSCredentials(pki.serverCertFile, pki.serverKeyFile, pki.caFile)
+	if err != nil {
+		t.Fatalf("LoadServerTLSCredentials: %v", err)
+	}
+	cliCreds, err := rpc.LoadClientTLSCredentials(pki.clientCertFile, pki.clientKeyFile, pki.caFile, "localhost")
+	if err != nil {
+		t.Fatalf("LoadClientTLSCredentials: %v", err)
+	}
+
+	srvConn, cliConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = srvConn.Close()
+		_ = cliConn.Close()
+	})
+
+	type hsResult struct {
+		info credentials.AuthInfo
+		err  error
+	}
+	srvCh := make(chan hsResult, 1)
+	go func() {
+		_, info, hsErr := srvCreds.ServerHandshake(srvConn)
+		srvCh <- hsResult{info: info, err: hsErr}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, cliInfo, cliErr := cliCreds.ClientHandshake(ctx, "localhost:443", cliConn)
+	if cliErr != nil {
+		t.Fatalf("ClientHandshake: %v", cliErr)
+	}
+	srvRes := <-srvCh
+	if srvRes.err != nil {
+		t.Fatalf("ServerHandshake: %v", srvRes.err)
+	}
+
+	for side, authInfo := range map[string]credentials.AuthInfo{
+		"client": cliInfo,
+		"server": srvRes.info,
+	} {
+		tlsInfo, ok := authInfo.(credentials.TLSInfo)
+		if !ok {
+			t.Fatalf("%s auth info type = %T, want credentials.TLSInfo", side, authInfo)
+		}
+		if tlsInfo.State.Version != tls.VersionTLS13 {
+			t.Fatalf("%s TLS version = %#x, want TLS 1.3 (%#x)", side, tlsInfo.State.Version, tls.VersionTLS13)
+		}
+		if tlsInfo.State.CurveID != tls.X25519MLKEM768 {
+			t.Fatalf("%s negotiated CurveID = %v, want %v", side, tlsInfo.State.CurveID, tls.X25519MLKEM768)
+		}
 	}
 }

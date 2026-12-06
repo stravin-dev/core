@@ -1,8 +1,14 @@
 package edge
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/binary"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -366,5 +372,170 @@ func TestSSHServer_NestedOrgRouteMapAndFailClosed(t *testing.T) {
 	_ = sessDeep.Close()
 	if !strings.Contains(deepStderr.String(), "invalid git command") {
 		t.Fatalf("expected invalid git command stderr, got %q", deepStderr.String())
+	}
+}
+
+func readServerKEXAlgorithms(t *testing.T, addr string) []string {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial raw tcp %s: %v", addr, err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	if _, err := io.WriteString(conn, "SSH-2.0-stravin-kex-probe\r\n"); err != nil {
+		t.Fatalf("write client ssh banner: %v", err)
+	}
+
+	r := bufio.NewReader(conn)
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read server ssh banner: %v", err)
+		}
+		if strings.HasPrefix(line, "SSH-2.0-") {
+			break
+		}
+	}
+
+	var hdr [5]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		t.Fatalf("read ssh packet header: %v", err)
+	}
+	packetLen := binary.BigEndian.Uint32(hdr[:4])
+	paddingLen := uint32(hdr[4])
+	if packetLen < 2 || packetLen > 65536 || paddingLen+1 >= packetLen {
+		t.Fatalf("invalid ssh packet lengths: packetLen=%d paddingLen=%d", packetLen, paddingLen)
+	}
+	body := make([]byte, packetLen-1)
+	if _, err := io.ReadFull(r, body); err != nil {
+		t.Fatalf("read ssh packet body: %v", err)
+	}
+	payload := body[:packetLen-paddingLen-1]
+	const msgKexInit = 20
+	if len(payload) < 21 || payload[0] != msgKexInit {
+		t.Fatalf("unexpected ssh packet: type=%d len=%d (want SSH_MSG_KEXINIT=20)", payload[0], len(payload))
+	}
+	kexLen := binary.BigEndian.Uint32(payload[17:21])
+	if int(21+kexLen) > len(payload) {
+		t.Fatalf("truncated kex_algorithms list: kexLen=%d payloadLen=%d", kexLen, len(payload))
+	}
+	return strings.Split(string(payload[21:21+kexLen]), ",")
+}
+
+func TestSSHServer_HybridPQCKEXAdvertisedFirstAndNegotiated(t *testing.T) {
+	env := newTestEdgeEnv(t, LimiterConfig{})
+	defer env.close()
+
+	if len(env.sshServer.sshCfg.KeyExchanges) == 0 || env.sshServer.sshCfg.KeyExchanges[0] != ssh.KeyExchangeMLKEM768X25519 {
+		t.Fatalf("server KeyExchanges = %v, want %q first", env.sshServer.sshCfg.KeyExchanges, ssh.KeyExchangeMLKEM768X25519)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ssh: %v", err)
+	}
+	go func() { _ = env.sshServer.Serve(ln) }()
+	defer func() { _ = env.sshServer.Close() }()
+
+	advertised := readServerKEXAlgorithms(t, ln.Addr().String())
+	if len(advertised) == 0 || advertised[0] != ssh.KeyExchangeMLKEM768X25519 {
+		t.Fatalf("wire SSH_MSG_KEXINIT kex_algorithms = %v, want %q first", advertised, ssh.KeyExchangeMLKEM768X25519)
+	}
+
+	client, err := ssh.Dial("tcp", ln.Addr().String(), &ssh.ClientConfig{
+		Config: ssh.Config{
+			KeyExchanges: []string{ssh.KeyExchangeMLKEM768X25519},
+		},
+		User:            "git",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(env.clientKey.(ssh.Signer))},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(), //nolint:gosec // ephemeral test host key
+		Timeout:         3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("ssh.Dial restricted to %s failed: %v", ssh.KeyExchangeMLKEM768X25519, err)
+	}
+	_ = client.Close()
+}
+
+func TestSSHServer_MultiHostKeys(t *testing.T) {
+	env := newTestEdgeEnv(t, LimiterConfig{})
+	defer env.close()
+
+	if _, err := NewSSHServer(nil, env.handler.auth, nil, env.handler.resolver, env.handler.router, env.handler.proxy, nil, nil); err == nil {
+		t.Fatal("NewSSHServer(nil) expected error, got nil")
+	}
+	if _, err := NewSSHServer([]ssh.Signer{nil}, env.handler.auth, nil, env.handler.resolver, env.handler.router, env.handler.proxy, nil, nil); err == nil {
+		t.Fatal("NewSSHServer([nil]) expected error, got nil")
+	}
+
+	edKey, err := LoadOrGenerateHostKey("")
+	if err != nil {
+		t.Fatalf("LoadOrGenerateHostKey: %v", err)
+	}
+	ecdsaPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	ecdsaKey, err := ssh.NewSignerFromKey(ecdsaPriv)
+	if err != nil {
+		t.Fatalf("ssh.NewSignerFromKey: %v", err)
+	}
+
+	sshSrv, err := NewSSHServer([]ssh.Signer{edKey, ecdsaKey}, env.handler.auth, nil, env.handler.resolver, env.handler.router, env.handler.proxy, env.handler.metrics, nil)
+	if err != nil {
+		t.Fatalf("NewSSHServer multi-key: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ssh: %v", err)
+	}
+	go func() { _ = sshSrv.Serve(ln) }()
+	defer func() { _ = sshSrv.Close() }()
+
+	cases := []struct {
+		name string
+		algo string
+		want ssh.PublicKey
+	}{
+		{name: "ed25519", algo: ssh.KeyAlgoED25519, want: edKey.PublicKey()},
+		{name: "ecdsa-p256", algo: ssh.KeyAlgoECDSA256, want: ecdsaKey.PublicKey()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotKey ssh.PublicKey
+			client, dialErr := ssh.Dial("tcp", ln.Addr().String(), &ssh.ClientConfig{
+				User:              "git",
+				Auth:              []ssh.AuthMethod{ssh.PublicKeys(env.clientKey.(ssh.Signer))},
+				HostKeyAlgorithms: []string{tc.algo},
+				HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+					gotKey = key
+					return nil
+				},
+				Timeout: 3 * time.Second,
+			})
+			if dialErr != nil {
+				t.Fatalf("ssh.Dial(%s): %v", tc.algo, dialErr)
+			}
+			_ = client.Close()
+			if gotKey == nil || !bytes.Equal(gotKey.Marshal(), tc.want.Marshal()) {
+				t.Fatalf("presented host key type=%v, want %s matching registered signer", gotKey, tc.algo)
+			}
+		})
+	}
+
+	// Verify ServerConfig.HostKeys works without setting single HostKey.
+	if _, err := NewServer(ServerConfig{
+		HostKeys:      []ssh.Signer{edKey, ecdsaKey},
+		Authenticator: env.handler.auth,
+		Limiter:       env.handler.limiter,
+		Resolver:      env.handler.resolver,
+		Router:        env.handler.router,
+		Proxy:         env.handler.proxy,
+		Telemetry:     env.tel,
+	}); err != nil {
+		t.Fatalf("NewServer with HostKeys: %v", err)
 	}
 }

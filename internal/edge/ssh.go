@@ -37,6 +37,19 @@ const (
 	defaultSSHMaxSessionsPerConn = 8
 )
 
+// defaultSSHKeyExchanges pins hybrid post-quantum key exchange (mlkem768x25519-sha256)
+// first so future x/crypto/ssh defaults cannot silently downgrade KEX, while keeping
+// strong classical algorithms as fallback for older SSH clients.
+var defaultSSHKeyExchanges = []string{
+	ssh.KeyExchangeMLKEM768X25519,
+	ssh.KeyExchangeCurve25519,
+	"curve25519-sha256@libssh.org",
+	ssh.KeyExchangeECDHP256,
+	ssh.KeyExchangeECDHP384,
+	ssh.KeyExchangeECDHP521,
+	ssh.KeyExchangeDH14SHA256,
+}
+
 // LoadOrGenerateHostKey loads a PEM-encoded SSH host private key from path, or
 // generates an ephemeral ed25519 host key when path is empty (for local dev/tests).
 func LoadOrGenerateHostKey(path string) (ssh.Signer, error) {
@@ -159,9 +172,10 @@ type SSHServer struct {
 	wg       sync.WaitGroup
 }
 
-// NewSSHServer constructs an SSHServer backed by hostKey and the provided collaborators.
+// NewSSHServer constructs an SSHServer backed by one or more hostKeys and the provided collaborators.
+// Accepting multiple host keys allows serving classical (e.g. Ed25519) and future PQC host keys simultaneously.
 func NewSSHServer(
-	hostKey ssh.Signer,
+	hostKeys []ssh.Signer,
 	auth Authenticator,
 	limiter Limiter,
 	resolver *Resolver,
@@ -170,8 +184,13 @@ func NewSSHServer(
 	metrics *Metrics,
 	logger *slog.Logger,
 ) (*SSHServer, error) {
-	if hostKey == nil {
-		return nil, errors.New("edge: ssh host key is required")
+	if len(hostKeys) == 0 {
+		return nil, errors.New("edge: at least one ssh host key is required")
+	}
+	for _, hk := range hostKeys {
+		if hk == nil {
+			return nil, errors.New("edge: ssh host key must not be nil")
+		}
 	}
 	if auth == nil {
 		return nil, errors.New("edge: authenticator is required")
@@ -221,6 +240,9 @@ func NewSSHServer(
 	}
 
 	cfg := &ssh.ServerConfig{
+		Config: ssh.Config{
+			KeyExchanges: append([]string(nil), defaultSSHKeyExchanges...),
+		},
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
 			principal, err := s.auth.AuthenticateSSHKey(s.baseCtx, key)
 			if err != nil {
@@ -235,7 +257,9 @@ func NewSSHServer(
 			}, nil
 		},
 	}
-	cfg.AddHostKey(hostKey)
+	for _, hk := range hostKeys {
+		cfg.AddHostKey(hk)
+	}
 	s.sshCfg = cfg
 	return s, nil
 }
