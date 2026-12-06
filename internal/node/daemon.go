@@ -292,7 +292,7 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 	contentPool := wasm.NewContentPool(wasm.ContentPoolConfig{})
 	hookEngine := wasm.NewEngine(
 		NewS3WasmLoader(s3Store),
-		NewDDBHookConfigStore(ddbRepo),
+		NewCachedDDBHookConfigStore(ddbRepo, ruleset.DefaultRefreshInterval),
 		wasm.EngineConfig{
 			ContentPool: contentPool,
 			Logger:      logger,
@@ -522,6 +522,18 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 	mux := http.NewServeMux()
 	probes.Register(mux)
 	mux.Handle("/metrics", metrics)
+	if cfg.AdminToken != "" {
+		adminHTTP, adminErr := admin.NewHTTPHandler(admin.HTTPHandlerConfig{
+			Service:    adminSvc,
+			AdminToken: cfg.AdminToken,
+		})
+		if adminErr != nil {
+			_ = grpcLn.Close()
+			_ = healthLn.Close()
+			return fmt.Errorf("node: init admin http handler: %w", adminErr)
+		}
+		mux.Handle("/v1/admin/", adminHTTP)
+	}
 	healthSrv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,

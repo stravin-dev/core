@@ -21,6 +21,7 @@ import (
 type runtimeDeps struct {
 	newTelemetry func(ctx context.Context, endpoint string) (*loadgen.Telemetry, error)
 	newRegistry  func() *loadgen.Registry
+	seedRulesets func(ctx context.Context, cfg loadgen.Config) (loadgen.RulesetSeedResult, error)
 }
 
 func defaultDeps(logOut io.Writer) runtimeDeps {
@@ -34,6 +35,14 @@ func defaultDeps(logOut io.Writer) runtimeDeps {
 				panic(err)
 			}
 			return reg
+		},
+		seedRulesets: func(ctx context.Context, cfg loadgen.Config) (loadgen.RulesetSeedResult, error) {
+			return loadgen.SeedRulesetPolicy(ctx, loadgen.RulesetSeedConfig{
+				AdminURL:   cfg.AdminURL,
+				AdminToken: cfg.AdminToken,
+				TenantID:   cfg.Tenant,
+				OrgID:      cfg.RulesetOrgID,
+			})
 		},
 	}
 }
@@ -57,6 +66,16 @@ func run(ctx context.Context, args []string, deps runtimeDeps, stdout, stderr io
 		}
 		_, _ = fmt.Fprintf(stderr, "stravin-loadgen: %v\n", err)
 		return 1
+	}
+
+	if cfg.SeedRulesets && deps.seedRulesets != nil {
+		seedRes, seedErr := deps.seedRulesets(ctx, cfg)
+		if seedErr != nil {
+			_, _ = fmt.Fprintf(stderr, "stravin-loadgen: seed rulesets: %v\n", seedErr)
+			return 1
+		}
+		_, _ = fmt.Fprintf(stderr, "stravin-loadgen: seeded active root-org Push+Branch+Tag rulesets scope=%s/%s/%s bundle_sha256=%s\n",
+			seedRes.TenantID, seedRes.ScopeType, seedRes.ScopeID, seedRes.BundleSHA256)
 	}
 
 	tel, err := deps.newTelemetry(ctx, cfg.OtelEndpoint)

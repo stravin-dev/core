@@ -3,6 +3,9 @@ package node
 import (
 	"context"
 	"errors"
+	"strings"
+	"sync"
+	"time"
 
 	"stravin.dev/core/internal/hooks/wasm"
 	"stravin.dev/core/internal/pack"
@@ -61,6 +64,104 @@ var (
 // NewDDBHookConfigStore wraps a DynamoDB repository as a wasm.HookConfigStore.
 func NewDDBHookConfigStore(store HookPolicyStore) wasm.HookConfigStore {
 	return &ddbHookConfigStore{store: store}
+}
+
+const (
+	defaultHookConfigCacheTTL     = 5 * time.Second
+	defaultHookConfigCacheMaxSize = 4096
+)
+
+type cachedHookEntry struct {
+	hooks     []wasm.HookConfig
+	expiresAt time.Time
+}
+
+// CachedDDBHookConfigStore decorates ddbHookConfigStore with a bounded short-TTL
+// RAM cache so warm pushes perform 0 DynamoDB reads when checking for custom Wasm
+// hooks (ADR-0007 §5.2, §8.1). Errors are never cached (fail-closed).
+type CachedDDBHookConfigStore struct {
+	inner   *ddbHookConfigStore
+	ttl     time.Duration
+	maxSize int
+	now     func() time.Time
+
+	mu      sync.RWMutex
+	entries map[string]cachedHookEntry
+}
+
+var (
+	_ wasm.HookConfigStore      = (*CachedDDBHookConfigStore)(nil)
+	_ wasm.HookChainConfigStore = (*CachedDDBHookConfigStore)(nil)
+)
+
+// NewCachedDDBHookConfigStore wraps store with a bounded TTL cache for custom
+// Wasm hook lookups. If ttl <= 0, defaults to 5s matching PolicyCache refresh cadence.
+func NewCachedDDBHookConfigStore(store HookPolicyStore, ttl time.Duration) *CachedDDBHookConfigStore {
+	if ttl <= 0 {
+		ttl = defaultHookConfigCacheTTL
+	}
+	return &CachedDDBHookConfigStore{
+		inner:   &ddbHookConfigStore{store: store},
+		ttl:     ttl,
+		maxSize: defaultHookConfigCacheMaxSize,
+		now:     time.Now,
+		entries: make(map[string]cachedHookEntry),
+	}
+}
+
+// InvalidateAll clears all cached hook-chain entries.
+func (c *CachedDDBHookConfigStore) InvalidateAll() {
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
+func (c *CachedDDBHookConfigStore) ListHooks(ctx context.Context, tenantID, repoID, orgID string) ([]wasm.HookConfig, error) {
+	key := "single|" + tenantID + "|" + repoID + "|" + orgID
+	if hooks, ok := c.get(key); ok {
+		return hooks, nil
+	}
+	hooks, err := c.inner.ListHooks(ctx, tenantID, repoID, orgID)
+	if err != nil {
+		return nil, err
+	}
+	c.put(key, hooks)
+	return hooks, nil
+}
+
+func (c *CachedDDBHookConfigStore) ListHooksForChain(ctx context.Context, tenantID, repoID string, ancestorOrgIDs []string) ([]wasm.HookConfig, error) {
+	key := "chain|" + tenantID + "|" + repoID + "|" + strings.Join(ancestorOrgIDs, ",")
+	if hooks, ok := c.get(key); ok {
+		return hooks, nil
+	}
+	hooks, err := c.inner.ListHooksForChain(ctx, tenantID, repoID, ancestorOrgIDs)
+	if err != nil {
+		return nil, err
+	}
+	c.put(key, hooks)
+	return hooks, nil
+}
+
+func (c *CachedDDBHookConfigStore) get(key string) ([]wasm.HookConfig, bool) {
+	now := c.now()
+	c.mu.RLock()
+	entry, ok := c.entries[key]
+	c.mu.RUnlock()
+	if !ok || !now.Before(entry.expiresAt) {
+		return nil, false
+	}
+	return entry.hooks, true
+}
+
+func (c *CachedDDBHookConfigStore) put(key string, hooks []wasm.HookConfig) {
+	cloned := append([]wasm.HookConfig(nil), hooks...)
+	exp := c.now().Add(c.ttl)
+	c.mu.Lock()
+	if len(c.entries) >= c.maxSize {
+		clear(c.entries)
+	}
+	c.entries[key] = cachedHookEntry{hooks: cloned, expiresAt: exp}
+	c.mu.Unlock()
 }
 
 func (s *ddbHookConfigStore) ListHooks(ctx context.Context, tenantID, repoID, orgID string) ([]wasm.HookConfig, error) {

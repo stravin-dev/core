@@ -19,6 +19,10 @@ SSH_KEY ?=
 TENANT ?= local
 REPOS ?= 3
 AUTH_TOKEN ?= dev:stravin-local-dev-token
+ADMIN_URL ?=
+ADMIN_TOKEN ?=
+SEED_RULESETS ?=
+RULESET_ORG ?= org_root
 OTEL_ENDPOINT ?=
 SEED ?= 0
 SCENARIOS ?=
@@ -79,6 +83,9 @@ load-test: build-loadgen
 		--tenant "$(TENANT)" \
 		--repos $(REPOS) \
 		--auth-token "$(AUTH_TOKEN)" \
+		$(if $(ADMIN_URL),--admin-url "$(ADMIN_URL)",) \
+		$(if $(ADMIN_TOKEN),--admin-token "$(ADMIN_TOKEN)",) \
+		$(if $(filter 1 true yes,$(SEED_RULESETS)),--seed-rulesets --ruleset-org "$(RULESET_ORG)",) \
 		--otel-endpoint "$(OTEL_ENDPOINT)" \
 		--seed $(SEED) \
 		$(if $(SCENARIOS),--scenarios "$(SCENARIOS)",) \
