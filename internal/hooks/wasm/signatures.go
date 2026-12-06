@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -170,6 +172,7 @@ type cachedSigningKey struct {
 }
 
 type verifiedMemoKey struct {
+	tenantID    string
 	commitOID   string
 	fingerprint string
 	revEpoch    uint64
@@ -177,7 +180,7 @@ type verifiedMemoKey struct {
 
 // SignatureVerifier verifies Git commit signatures natively in Go using an in-process
 // revocation-aware signing-key cache (zero Valkey dependency) and
-// (commit_oid, key_fingerprint, key_rev_epoch) -> VERIFIED memoization (ADR-0007 §5.3).
+// (tenant_id, commit_oid, key_fingerprint, key_rev_epoch) -> VERIFIED memoization (ADR-0007 §5.3).
 type SignatureVerifier struct {
 	resolver        SigningKeyResolver
 	pgpVerifier     PGPVerifier
@@ -335,7 +338,7 @@ func (v *SignatureVerifier) verifySSHCommit(ctx context.Context, tenantID, commi
 	fp := ssh.FingerprintSHA256(parsed.pubKey)
 	epoch := v.currentRevEpoch(tenantID, fp)
 
-	if memo, ok := v.lookupVerifiedMemo(commitOID, fp, epoch); ok {
+	if memo, ok := v.lookupVerifiedMemo(tenantID, commitOID, fp, epoch); ok {
 		return memo
 	}
 
@@ -363,7 +366,7 @@ func (v *SignatureVerifier) verifySSHCommit(ctx context.Context, tenantID, commi
 		KeyType:        "ssh",
 		PrincipalID:    key.PrincipalID,
 	}
-	v.storeVerifiedMemo(commitOID, fp, effectiveEpoch, res)
+	v.storeVerifiedMemo(tenantID, commitOID, fp, effectiveEpoch, res)
 	return res
 }
 
@@ -373,7 +376,7 @@ func (v *SignatureVerifier) verifyGPGCommit(ctx context.Context, tenantID, commi
 		return SignatureResult{CommitOID: commitOID, Status: SignatureUnverified, KeyType: "gpg", Reason: "unable to extract pgp key fingerprint"}
 	}
 	epoch := v.currentRevEpoch(tenantID, fp)
-	if memo, ok := v.lookupVerifiedMemo(commitOID, fp, epoch); ok {
+	if memo, ok := v.lookupVerifiedMemo(tenantID, commitOID, fp, epoch); ok {
 		return memo
 	}
 
@@ -399,7 +402,7 @@ func (v *SignatureVerifier) verifyGPGCommit(ctx context.Context, tenantID, commi
 		KeyType:        "gpg",
 		PrincipalID:    key.PrincipalID,
 	}
-	v.storeVerifiedMemo(commitOID, fp, max(epoch, key.RevEpoch), res)
+	v.storeVerifiedMemo(tenantID, commitOID, fp, max(epoch, key.RevEpoch), res)
 	return res
 }
 
@@ -433,6 +436,9 @@ func (v *SignatureVerifier) resolveKey(ctx context.Context, tenantID, fp, keyTyp
 		clear(v.keyCache)
 	}
 	v.keyCache[ck] = cachedSigningKey{key: key, expiresAt: now.Add(v.keyTTL)}
+	if key.RevEpoch > v.revEpochs[ck] {
+		v.revEpochs[ck] = key.RevEpoch
+	}
 	v.mu.Unlock()
 
 	if key.Revoked {
@@ -447,20 +453,24 @@ func (v *SignatureVerifier) currentRevEpoch(tenantID, fp string) uint64 {
 	return v.revEpochs[signingKeyCacheKey{tenantID: tenantID, fingerprint: fp}]
 }
 
-func (v *SignatureVerifier) lookupVerifiedMemo(commitOID, fp string, revEpoch uint64) (SignatureResult, bool) {
+func (v *SignatureVerifier) lookupVerifiedMemo(tenantID, commitOID, fp string, revEpoch uint64) (SignatureResult, bool) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	res, ok := v.verifiedMemo[verifiedMemoKey{commitOID: commitOID, fingerprint: fp, revEpoch: revEpoch}]
+	res, ok := v.verifiedMemo[verifiedMemoKey{tenantID: tenantID, commitOID: commitOID, fingerprint: fp, revEpoch: revEpoch}]
 	return res, ok
 }
 
-func (v *SignatureVerifier) storeVerifiedMemo(commitOID, fp string, revEpoch uint64, res SignatureResult) {
+func (v *SignatureVerifier) storeVerifiedMemo(tenantID, commitOID, fp string, revEpoch uint64, res SignatureResult) {
+	ck := signingKeyCacheKey{tenantID: tenantID, fingerprint: fp}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if revEpoch > v.revEpochs[ck] {
+		v.revEpochs[ck] = revEpoch
+	}
 	if len(v.verifiedMemo) >= v.maxVerifiedMemo {
 		clear(v.verifiedMemo)
 	}
-	v.verifiedMemo[verifiedMemoKey{commitOID: commitOID, fingerprint: fp, revEpoch: revEpoch}] = res
+	v.verifiedMemo[verifiedMemoKey{tenantID: tenantID, commitOID: commitOID, fingerprint: fp, revEpoch: revEpoch}] = res
 }
 
 type parsedSSHSIG struct {
@@ -618,8 +628,9 @@ func extractCommitSignatureHeader(raw []byte) (rawSig, signedPayload string) {
 	return strings.TrimRight(sigBuf.String(), "\n"), payloadBuf.String()
 }
 
-// extractPGPKeyHint extracts an explicit KeyID header from an armored PGP block when present,
-// or derives a deterministic SHA-256 fingerprint of the decoded OpenPGP signature packet header.
+// extractPGPKeyHint extracts an explicit KeyID armor header when present, or parses
+// the ASCII-armored RFC 4880/9580 OpenPGP signature packet for its Issuer Fingerprint
+// (subpacket 33), Issuer Key ID (subpacket 16), or v3 signer key ID.
 func extractPGPKeyHint(rawSig string) string {
 	for _, line := range strings.Split(rawSig, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -629,5 +640,241 @@ func extractPGPKeyHint(rawSig string) string {
 			}
 		}
 	}
-	return ""
+	rawPacket, ok := decodePGPArmorBody(rawSig)
+	if !ok {
+		return ""
+	}
+	sigBody, ok := parseOpenPGPSignaturePacketBody(rawPacket)
+	if !ok {
+		return ""
+	}
+	return extractOpenPGPIssuerHint(sigBody)
+}
+
+func decodePGPArmorBody(armor string) ([]byte, bool) {
+	var b64 strings.Builder
+	inBlock := false
+	inBody := false
+	for _, line := range strings.Split(armor, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !inBlock {
+			if trimmed == "-----BEGIN PGP SIGNATURE-----" {
+				inBlock = true
+			}
+			continue
+		}
+		if trimmed == "-----END PGP SIGNATURE-----" {
+			break
+		}
+		if !inBody {
+			if trimmed == "" {
+				inBody = true
+				continue
+			}
+			if strings.Contains(trimmed, ":") {
+				continue
+			}
+			inBody = true
+		}
+		if trimmed == "" || strings.HasPrefix(trimmed, "=") {
+			// RFC 4880 §6.2 CRC24 line starts with '=' and terminates base64 payload.
+			if strings.HasPrefix(trimmed, "=") {
+				break
+			}
+			continue
+		}
+		b64.WriteString(trimmed)
+	}
+	if b64.Len() == 0 {
+		return nil, false
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64.String())
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	return raw, true
+}
+
+func parseOpenPGPSignaturePacketBody(raw []byte) ([]byte, bool) {
+	if len(raw) < 2 || raw[0]&0x80 == 0 {
+		return nil, false
+	}
+	var (
+		tag      byte
+		bodyOff  int
+		bodyLen  int
+		indefLen bool
+	)
+	if raw[0]&0x40 != 0 {
+		// New format packet header (RFC 4880 §4.2.2).
+		tag = raw[0] & 0x3f
+		l0 := raw[1]
+		switch {
+		case l0 < 192:
+			bodyLen = int(l0)
+			bodyOff = 2
+		case l0 <= 223:
+			if len(raw) < 3 {
+				return nil, false
+			}
+			bodyLen = ((int(l0) - 192) << 8) + int(raw[2]) + 192
+			bodyOff = 3
+		case l0 == 255:
+			if len(raw) < 6 {
+				return nil, false
+			}
+			bodyLen = int(binary.BigEndian.Uint32(raw[2:6]))
+			bodyOff = 6
+		default:
+			// Partial body length (224..254): first chunk length is 1 << (l0 & 0x1f).
+			bodyLen = 1 << (l0 & 0x1f)
+			bodyOff = 2
+		}
+	} else {
+		// Old format packet header (RFC 4880 §4.2.1).
+		tag = (raw[0] >> 2) & 0x0f
+		switch raw[0] & 0x03 {
+		case 0:
+			bodyLen = int(raw[1])
+			bodyOff = 2
+		case 1:
+			if len(raw) < 3 {
+				return nil, false
+			}
+			bodyLen = int(binary.BigEndian.Uint16(raw[1:3]))
+			bodyOff = 3
+		case 2:
+			if len(raw) < 5 {
+				return nil, false
+			}
+			bodyLen = int(binary.BigEndian.Uint32(raw[1:5]))
+			bodyOff = 5
+		case 3:
+			bodyOff = 1
+			indefLen = true
+		}
+	}
+	// Packet tag 2 is an OpenPGP Signature Packet.
+	if tag != 2 || bodyOff > len(raw) {
+		return nil, false
+	}
+	if indefLen || bodyOff+bodyLen > len(raw) {
+		return raw[bodyOff:], true
+	}
+	return raw[bodyOff : bodyOff+bodyLen], true
+}
+
+func extractOpenPGPIssuerHint(sigBody []byte) string {
+	if len(sigBody) == 0 {
+		return ""
+	}
+	switch sigBody[0] {
+	case 3:
+		// RFC 4880 §5.2.2: version(1), hashedLen(1 == 5), sigType(1), creation(4), signerKeyID(8).
+		if len(sigBody) < 15 || sigBody[1] != 5 {
+			return ""
+		}
+		return strings.ToUpper(hex.EncodeToString(sigBody[7:15]))
+	case 4:
+		// RFC 4880 §5.2.3: version(1), sigType(1), pubAlgo(1), hashAlgo(1), hashedLen(2), hashedSub, unhashedLen(2), unhashedSub.
+		if len(sigBody) < 6 {
+			return ""
+		}
+		hashedLen := int(binary.BigEndian.Uint16(sigBody[4:6]))
+		hashedEnd := 6 + hashedLen
+		if hashedEnd > len(sigBody) {
+			return ""
+		}
+		fp, keyID := scanOpenPGPSubpackets(sigBody[6:hashedEnd])
+		if fp != "" {
+			return fp
+		}
+		if hashedEnd+2 <= len(sigBody) {
+			unhashedLen := int(binary.BigEndian.Uint16(sigBody[hashedEnd : hashedEnd+2]))
+			unhashedEnd := hashedEnd + 2 + unhashedLen
+			if unhashedEnd <= len(sigBody) {
+				ufp, uKeyID := scanOpenPGPSubpackets(sigBody[hashedEnd+2 : unhashedEnd])
+				if ufp != "" {
+					return ufp
+				}
+				if keyID == "" {
+					keyID = uKeyID
+				}
+			}
+		}
+		return keyID
+	case 6:
+		// RFC 9580 v6: version(1), sigType(1), pubAlgo(1), hashAlgo(1), hashedLen(4), hashedSub, unhashedLen(4), unhashedSub.
+		if len(sigBody) < 8 {
+			return ""
+		}
+		hashedLen := int(binary.BigEndian.Uint32(sigBody[4:8]))
+		hashedEnd := 8 + hashedLen
+		if hashedLen < 0 || hashedEnd > len(sigBody) {
+			return ""
+		}
+		fp, keyID := scanOpenPGPSubpackets(sigBody[8:hashedEnd])
+		if fp != "" {
+			return fp
+		}
+		if hashedEnd+4 <= len(sigBody) {
+			unhashedLen := int(binary.BigEndian.Uint32(sigBody[hashedEnd : hashedEnd+4]))
+			unhashedEnd := hashedEnd + 4 + unhashedLen
+			if unhashedLen >= 0 && unhashedEnd <= len(sigBody) {
+				ufp, uKeyID := scanOpenPGPSubpackets(sigBody[hashedEnd+4 : unhashedEnd])
+				if ufp != "" {
+					return ufp
+				}
+				if keyID == "" {
+					keyID = uKeyID
+				}
+			}
+		}
+		return keyID
+	default:
+		return ""
+	}
+}
+
+func scanOpenPGPSubpackets(data []byte) (fingerprint, keyID string) {
+	pos := 0
+	for pos < len(data) {
+		var subLen int
+		l0 := data[pos]
+		switch {
+		case l0 < 192:
+			subLen = int(l0)
+			pos++
+		case l0 < 255:
+			if pos+1 >= len(data) {
+				return fingerprint, keyID
+			}
+			subLen = ((int(l0) - 192) << 8) + int(data[pos+1]) + 192
+			pos += 2
+		default:
+			if pos+4 >= len(data) {
+				return fingerprint, keyID
+			}
+			subLen = int(binary.BigEndian.Uint32(data[pos+1 : pos+5]))
+			pos += 5
+		}
+		if subLen <= 0 || pos+subLen > len(data) {
+			return fingerprint, keyID
+		}
+		subType := data[pos] & 0x7f
+		payload := data[pos+1 : pos+subLen]
+		pos += subLen
+
+		switch subType {
+		case 33: // Issuer Fingerprint: keyVersion(1) + fingerprint bytes.
+			if fingerprint == "" && len(payload) >= 21 {
+				fingerprint = strings.ToUpper(hex.EncodeToString(payload[1:]))
+			}
+		case 16: // Issuer Key ID: 8 bytes.
+			if keyID == "" && len(payload) == 8 {
+				keyID = strings.ToUpper(hex.EncodeToString(payload))
+			}
+		}
+	}
+	return fingerprint, keyID
 }

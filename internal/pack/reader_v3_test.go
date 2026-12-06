@@ -244,3 +244,59 @@ func TestPackReaderBlobSizeUsesPackEntriesWithoutReadingFallbackBlob(t *testing.
 		t.Fatalf("NewSize = %d, want 987654321 (from pack entry metadata)", changes[0].NewSize)
 	}
 }
+
+type sizeOnlyFallbackResolver struct {
+	t            *testing.T
+	sizes        map[OID]int64
+	resolveCalls int
+	sizeCalls    int
+}
+
+func (r *sizeOnlyFallbackResolver) ResolveBase(oid OID) (ObjectType, []byte, error) {
+	r.resolveCalls++
+	r.t.Errorf("ResolveBase(%s) called; expected metadata-only size resolution with 0 blob reads", oid)
+	return 0, nil, ErrObjectNotFound
+}
+
+func (r *sizeOnlyFallbackResolver) ResolveSize(oid OID) (ObjectType, int64, error) {
+	r.sizeCalls++
+	if sz, ok := r.sizes[oid]; ok {
+		return ObjBlob, sz, nil
+	}
+	return 0, 0, ErrObjectNotFound
+}
+
+func TestPackReaderDiffTreeBlobSizeUsesObjectSizeResolverWithoutResolveBase(t *testing.T) {
+	const fiftyMiB = 50 << 20
+	blobOID := ComputeOID(ObjBlob, []byte("fallback-50mib-placeholder"))
+	tree := makeTestObject(ObjTree, buildTestTreeBytes([]TreeEntry{
+		{Mode: 0o100644, Name: "weights.bin", OID: blobOID},
+	}))
+
+	fb := &sizeOnlyFallbackResolver{
+		t:     t,
+		sizes: map[OID]int64{blobOID: fiftyMiB},
+	}
+	parsed := &ParsedPack{
+		HashAlgorithm: SHA1,
+		Objects:       map[OID]*Object{tree.OID: tree},
+	}
+
+	reader := NewPackReader(parsed, fb)
+	changes, err := reader.DiffTreeContext(context.Background(), OID{}, tree.OID, 10)
+	if err != nil {
+		t.Fatalf("DiffTreeContext error = %v", err)
+	}
+	if len(changes) != 1 {
+		t.Fatalf("got %d changes, want 1", len(changes))
+	}
+	if changes[0].NewSize != fiftyMiB {
+		t.Fatalf("NewSize = %d, want %d (50 MiB)", changes[0].NewSize, fiftyMiB)
+	}
+	if fb.resolveCalls != 0 {
+		t.Fatalf("ResolveBase calls = %d, want 0", fb.resolveCalls)
+	}
+	if fb.sizeCalls != 1 {
+		t.Fatalf("ResolveSize calls = %d, want 1", fb.sizeCalls)
+	}
+}
