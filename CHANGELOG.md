@@ -1,3 +1,16 @@
+# [1.26.0](https://github.com/stravin-dev/core/compare/v1.25.0...v1.26.0) (2026-12-06)
+
+
+### Bug Fixes
+
+* **node:** require non-empty repo_id and add forged principal claims negative tests ([#224](https://github.com/stravin-dev/core/issues/224)) ([a2c42ee](https://github.com/stravin-dev/core/commit/a2c42eec51cbbc29905df7e47a62621acaff6e1f))
+
+
+### Features
+
+* **rulesets:** PushContext v3 verified principal claims & Gate Merge Token verification ([#224](https://github.com/stravin-dev/core/issues/224)) ([a2d1162](https://github.com/stravin-dev/core/commit/a2d11622d5f7eaf79c5091b4a497558f59bf0de0))
+* **rulesets:** PushContext v3 verified principal claims & Gate Merge Token verification ([#233](https://github.com/stravin-dev/core/issues/233)) ([375d90f](https://github.com/stravin-dev/core/commit/375d90fd165436edda020bddd18d990949f8ae3b))
+
 # [1.25.0](https://github.com/stravin-dev/core/compare/v1.24.0...v1.25.0) (2026-12-06)
 
 
