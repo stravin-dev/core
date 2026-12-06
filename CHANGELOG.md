@@ -1,3 +1,17 @@
+# [1.29.0](https://github.com/stravin-dev/core/compare/v1.28.0...v1.29.0) (2026-12-06)
+
+
+### Bug Fixes
+
+* **node:** scope Wasm hook config cache to native ruleset mode ([#228](https://github.com/stravin-dev/core/issues/228)) ([d0647cf](https://github.com/stravin-dev/core/commit/d0647cf53ea1919aa8a95941771b71f899032b94))
+
+
+### Features
+
+* **loadgen:** wire ruleset signing key/kid flags and local JWKS Compose bootstrap ([#228](https://github.com/stravin-dev/core/issues/228)) ([39a4965](https://github.com/stravin-dev/core/commit/39a49656ebf23cd3089fb8473ed9b64dc3d4f510))
+* **rulesets:** Phase 4 cutover verification, loadgen ruleset seeding & >=100 req/s benchmark gate ([#228](https://github.com/stravin-dev/core/issues/228)) ([ddfbf52](https://github.com/stravin-dev/core/commit/ddfbf524470937859a537c6bbc72e59fd5f13e85))
+* **rulesets:** Phase 4 cutover verification, loadgen ruleset seeding & >=100 req/s benchmark gate ([#228](https://github.com/stravin-dev/core/issues/228)) ([#236](https://github.com/stravin-dev/core/issues/236)) ([d8e62da](https://github.com/stravin-dev/core/commit/d8e62dad0797d53760cc5a169fa74ddbc302cc57))
+
 # [1.28.0](https://github.com/stravin-dev/core/compare/v1.27.0...v1.28.0) (2026-12-06)
 
 
