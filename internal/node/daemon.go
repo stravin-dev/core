@@ -76,6 +76,7 @@ type DaemonConfig struct {
 	AdminToken               string
 	PolicyJWKSURL            string
 	PolicyVerifier           *ruleset.EnvelopeVerifier
+	WasmHookCacheTTL         time.Duration
 	GateJWKSURL              string
 	AuthJWKSURL              string
 	NATSURL                  string
@@ -140,6 +141,13 @@ func LoadDaemonConfigFromEnv() DaemonConfig {
 		}
 	}
 
+	var wasmHookCacheTTL time.Duration
+	if raw := strings.TrimSpace(os.Getenv("STRAVIN_WASM_HOOK_CACHE_TTL")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			wasmHookCacheTTL = d
+		}
+	}
+
 	return DaemonConfig{
 		Region:                   lease.Region(region),
 		GRPCAddr:                 envOrDefault("STRAVIN_GRPC_ADDR", defaultGRPCAddr),
@@ -160,6 +168,7 @@ func LoadDaemonConfigFromEnv() DaemonConfig {
 		GitExec:                  gitexec.LoadConfigFromEnv(defaultGitExecTimeout, nil),
 		AdminToken:               strings.TrimSpace(os.Getenv("STRAVIN_ADMIN_TOKEN")),
 		PolicyJWKSURL:            strings.TrimSpace(os.Getenv("STRAVIN_POLICY_JWKS_URL")),
+		WasmHookCacheTTL:         wasmHookCacheTTL,
 		GateJWKSURL:              strings.TrimSpace(os.Getenv("STRAVIN_GATE_JWKS_URL")),
 		AuthJWKSURL:              strings.TrimSpace(os.Getenv("STRAVIN_AUTH_JWKS_URL")),
 		NATSURL:                  strings.TrimSpace(os.Getenv("STRAVIN_NATS_URL")),
@@ -290,17 +299,6 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 	defer materializer.Close()
 
 	contentPool := wasm.NewContentPool(wasm.ContentPoolConfig{})
-	hookEngine := wasm.NewEngine(
-		NewS3WasmLoader(s3Store),
-		NewCachedDDBHookConfigStore(ddbRepo, ruleset.DefaultRefreshInterval),
-		wasm.EngineConfig{
-			ContentPool: contentPool,
-			Logger:      logger,
-		},
-	)
-	defer func() {
-		_ = hookEngine.Close(context.Background())
-	}()
 
 	policyVerifier := cfg.PolicyVerifier
 	if policyVerifier == nil && cfg.PolicyJWKSURL != "" {
@@ -317,6 +315,32 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 			return fmt.Errorf("node: init policy envelope verifier: %w", err)
 		}
 	}
+
+	hookCacheTTL := cfg.WasmHookCacheTTL
+	if hookCacheTTL == 0 && policyVerifier != nil {
+		// In native ruleset mode, cache custom Wasm hook lookups on the same 5s
+		// cadence as PolicyCache so warm pushes perform 0 DynamoDB reads (ADR-0007 §5.2).
+		// Legacy Wasm-only mode stays uncached so out-of-band stravin-admin hook updates
+		// take effect immediately.
+		hookCacheTTL = ruleset.DefaultRefreshInterval
+	}
+	var hookConfigStore wasm.HookConfigStore
+	if hookCacheTTL > 0 {
+		hookConfigStore = NewCachedDDBHookConfigStore(ddbRepo, hookCacheTTL)
+	} else {
+		hookConfigStore = NewDDBHookConfigStore(ddbRepo)
+	}
+	hookEngine := wasm.NewEngine(
+		NewS3WasmLoader(s3Store),
+		hookConfigStore,
+		wasm.EngineConfig{
+			ContentPool: contentPool,
+			Logger:      logger,
+		},
+	)
+	defer func() {
+		_ = hookEngine.Close(context.Background())
+	}()
 
 	var (
 		rulesetEval   *ruleset.Evaluator
