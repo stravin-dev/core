@@ -1,3 +1,16 @@
+# [1.28.0](https://github.com/stravin-dev/core/compare/v1.27.0...v1.28.0) (2026-12-06)
+
+
+### Bug Fixes
+
+* **rulesets:** carry DefaultBranch on PushContext & audit all MergeRefs token rejections ([#227](https://github.com/stravin-dev/core/issues/227)) ([ee5ef16](https://github.com/stravin-dev/core/commit/ee5ef16ef2a7ec3d0ca6f4939b8c5dee85474c9b))
+
+
+### Features
+
+* **rulesets:** verdict outbox (RH#s/HV#), hook.verdict relay & Phase 0 exit tests ([#227](https://github.com/stravin-dev/core/issues/227)) ([99c40fc](https://github.com/stravin-dev/core/commit/99c40fcc7f6e0562083e343d0ae248d9f9b0dec7))
+* **rulesets:** verdict outbox (RH#s/HV#), hook.verdict relay & Phase 0 exit tests ([#227](https://github.com/stravin-dev/core/issues/227)) ([#235](https://github.com/stravin-dev/core/issues/235)) ([aa46ced](https://github.com/stravin-dev/core/commit/aa46cede8301762af7bcc49a485003017ffb856d))
+
 # [1.27.0](https://github.com/stravin-dev/core/compare/v1.26.0...v1.27.0) (2026-12-06)
 
 
