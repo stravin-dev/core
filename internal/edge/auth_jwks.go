@@ -2,17 +2,11 @@ package edge
 
 import (
 	"context"
-	"crypto"
-	"crypto/ecdsa"
-	"crypto/ed25519"
-	"crypto/rsa"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"strings"
 	"time"
 
@@ -31,6 +25,7 @@ type JWKSAuthenticatorConfig struct {
 	ClockSkew         time.Duration
 	AllowedScopes     []string
 	KeyProvider       KeyProvider
+	Verifiers         *VerifierRegistry
 	RevocationChecker RevocationChecker
 	RevEpochChecker   RevEpochChecker
 	RequireRevocation bool
@@ -46,6 +41,7 @@ type JWKSAuthenticator struct {
 	clockSkew     time.Duration
 	allowedScopes map[string]struct{}
 	keys          KeyProvider
+	verifiers     *VerifierRegistry
 	revocation    RevocationChecker
 	revEpoch      RevEpochChecker
 	sshFallback   Authenticator
@@ -104,12 +100,18 @@ func NewJWKSAuthenticator(cfg JWKSAuthenticatorConfig) (*JWKSAuthenticator, erro
 		nowFn = time.Now
 	}
 
+	verifiers := cfg.Verifiers
+	if verifiers == nil {
+		verifiers = DefaultVerifierRegistry()
+	}
+
 	return &JWKSAuthenticator{
 		issuer:        issuer,
 		audience:      audience,
 		clockSkew:     skew,
 		allowedScopes: allowed,
 		keys:          cfg.KeyProvider,
+		verifiers:     verifiers,
 		revocation:    cfg.RevocationChecker,
 		revEpoch:      revEpoch,
 		sshFallback:   cfg.SSHFallback,
@@ -170,7 +172,8 @@ func (a *JWKSAuthenticator) AuthenticateToken(ctx context.Context, token string)
 	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
 		return Principal{}, ErrUnauthorized
 	}
-	if !isAllowedJWTAlg(hdr.Alg) || strings.TrimSpace(hdr.Kid) == "" {
+	verifier, ok := a.verifiers.Lookup(hdr.Alg)
+	if !ok || strings.TrimSpace(hdr.Kid) == "" {
 		return Principal{}, ErrUnauthorized
 	}
 	if hdr.Typ != "" && !strings.EqualFold(hdr.Typ, "JWT") && !strings.EqualFold(hdr.Typ, "at+jwt") {
@@ -190,7 +193,7 @@ func (a *JWKSAuthenticator) AuthenticateToken(ctx context.Context, token string)
 		return Principal{}, ErrUnauthorized
 	}
 	signingInput := []byte(headerB64 + "." + payloadB64)
-	if !verifyJWTSignature(hdr.Alg, jwk.PublicKey, signingInput, sigBytes) {
+	if !verifier.Verify(jwk.PublicKey, signingInput, sigBytes) {
 		return Principal{}, ErrUnauthorized
 	}
 
@@ -345,47 +348,6 @@ func splitCompactJWS(token string) (string, string, string, bool) {
 		return "", "", "", false
 	}
 	return token[:first], rest[:second], sig, true
-}
-
-func isAllowedJWTAlg(alg string) bool {
-	switch alg {
-	case "EdDSA", "ES256", "RS256":
-		return true
-	default:
-		return false
-	}
-}
-
-func verifyJWTSignature(alg string, pub crypto.PublicKey, signingInput, sig []byte) bool {
-	switch alg {
-	case "EdDSA":
-		edPub, ok := pub.(ed25519.PublicKey)
-		if !ok || len(sig) != ed25519.SignatureSize {
-			return false
-		}
-		return ed25519.Verify(edPub, signingInput, sig)
-
-	case "ES256":
-		ecPub, ok := pub.(*ecdsa.PublicKey)
-		if !ok || len(sig) != 64 {
-			return false
-		}
-		r := new(big.Int).SetBytes(sig[:32])
-		s := new(big.Int).SetBytes(sig[32:])
-		sum := sha256.Sum256(signingInput)
-		return ecdsa.Verify(ecPub, sum[:], r, s)
-
-	case "RS256":
-		rsaPub, ok := pub.(*rsa.PublicKey)
-		if !ok || rsaPub.N.BitLen() < minRSAModulusBits {
-			return false
-		}
-		sum := sha256.Sum256(signingInput)
-		return rsa.VerifyPKCS1v15(rsaPub, crypto.SHA256, sum[:], sig) == nil
-
-	default:
-		return false
-	}
 }
 
 func audienceContains(aud []string, expected string) bool {
