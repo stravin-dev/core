@@ -34,6 +34,8 @@ type ServerConfig struct {
 	HostKeys                 []ssh.Signer // Multiple SSH host keys served simultaneously (e.g. classical Ed25519 + PQC).
 	Authenticator            Authenticator
 	SSHRepoAuthorizer        SSHRepoAuthorizer
+	PrincipalClaimsResolver  PrincipalClaimsResolver
+	PrincipalClaimsSigner    PrincipalClaimsSigner
 	Limiter                  Limiter
 	Resolver                 *Resolver
 	RouteResolver            RouteResolver
@@ -89,12 +91,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	httpHandler.SetPackCache(cfg.PackCache)
 	httpHandler.SetRouteResolver(cfg.RouteResolver)
 	httpHandler.SetMaxOrgDepth(cfg.MaxOrgDepth)
+	httpHandler.SetPrincipalClaims(cfg.PrincipalClaimsResolver, cfg.PrincipalClaimsSigner)
 	sshServer, err := NewSSHServer(resolveHostKeys(cfg.HostKey, cfg.HostKeys), cfg.Authenticator, cfg.Limiter, cfg.Resolver, cfg.Router, cfg.Proxy, metrics, cfg.Logger)
 	if err != nil {
 		return nil, err
 	}
 	sshServer.SetRouteResolver(cfg.RouteResolver)
 	sshServer.SetMaxOrgDepth(cfg.MaxOrgDepth)
+	sshServer.SetPrincipalClaims(cfg.PrincipalClaimsResolver, cfg.PrincipalClaimsSigner)
 	if cfg.SSHRepoAuthorizer != nil {
 		sshServer.SetSSHRepoAuthorizer(cfg.SSHRepoAuthorizer)
 	}

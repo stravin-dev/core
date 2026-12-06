@@ -39,6 +39,8 @@ type pushContextOptions struct {
 	Repo              tenant.RepoKey
 	Meta              ddb.RepoMeta
 	ActorID           string
+	Principal         *wasm.PrincipalClaims
+	PushOptions       []string
 	Operation         string
 	GateAuthorization *wasm.GateAuthorization
 	Updates           []ddb.RefUpdate
@@ -66,12 +68,25 @@ func buildWasmPushContextWithOptions(opts pushContextOptions) wasm.PushContext {
 		directOrg = ancestors[len(ancestors)-1]
 	}
 
+	principal := opts.Principal.Clone()
+	actorID := strings.TrimSpace(opts.ActorID)
+	if actorID == "" && principal != nil {
+		actorID = strings.TrimSpace(principal.ActorID)
+	}
+
+	var pushOpts []string
+	if len(opts.PushOptions) > 0 {
+		pushOpts = append([]string(nil), opts.PushOptions...)
+	}
+
 	return wasm.PushContext{
 		TenantID:          string(opts.Repo.TenantID),
 		RepoID:            string(opts.Repo.RepoID),
 		OrgID:             directOrg,
 		AncestorOrgIDs:    ancestors,
-		ActorID:           strings.TrimSpace(opts.ActorID),
+		ActorID:           actorID,
+		Principal:         principal,
+		PushOptions:       pushOpts,
 		Operation:         opts.Operation,
 		ObjectFormat:      string(opts.Meta.EffectiveObjectFormat()),
 		GateAuthorization: opts.GateAuthorization,

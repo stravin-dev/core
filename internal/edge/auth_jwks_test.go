@@ -809,12 +809,12 @@ func TestJWKSAuthenticator_BackgroundRefreshAndSSHFallback(t *testing.T) {
 
 	deadline := time.Now().Add(1 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, ok := ks.lookup("kid-bg-2"); ok {
+		if _, ok := ks.Lookup("kid-bg-2"); ok {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if _, ok := ks.lookup("kid-bg-2"); !ok {
+	if _, ok := ks.Lookup("kid-bg-2"); !ok {
 		t.Fatalf("background refresh did not load rotated key kid-bg-2 (fetches=%d)", fetches.Load())
 	}
 

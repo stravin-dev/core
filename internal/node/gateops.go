@@ -27,29 +27,33 @@ type MergeTokenVerifier interface {
 
 // GateOpsServerConfig configures the stravin.core.v1.GateOps gRPC service on stravin-node.
 type GateOpsServerConfig struct {
-	Materializer       *Materializer
-	Committer          PushCommitter
-	LeaseRefresher     *LeaseRefresher
-	HookEngine         HookEvaluator
-	MergeTokenVerifier MergeTokenVerifier
-	Telemetry          *telemetry.Provider
-	Metrics            *Metrics
-	Logger             *slog.Logger
-	Region             string
+	Materializer        *Materializer
+	Committer           PushCommitter
+	LeaseRefresher      *LeaseRefresher
+	HookEngine          HookEvaluator
+	MergeTokenVerifier  MergeTokenVerifier
+	ProtectedRefs       ProtectedRefChecker
+	ScopedTokenVerifier PrincipalClaimsVerifier
+	Telemetry           *telemetry.Provider
+	Metrics             *Metrics
+	Logger              *slog.Logger
+	Region              string
 }
 
 // GateOpsServer implements rpc.GateOpsHandler with epoch fencing, refs/stravin/gate/*
 // namespace enforcement, and full ruleset hook chain evaluation.
 type GateOpsServer struct {
-	materializer       *Materializer
-	committer          PushCommitter
-	leaseRefresher     *LeaseRefresher
-	hookEngine         HookEvaluator
-	mergeTokenVerifier MergeTokenVerifier
-	region             lease.Region
-	tracer             trace.Tracer
-	metrics            *Metrics
-	logger             *slog.Logger
+	materializer        *Materializer
+	committer           PushCommitter
+	leaseRefresher      *LeaseRefresher
+	hookEngine          HookEvaluator
+	mergeTokenVerifier  MergeTokenVerifier
+	protectedRefs       ProtectedRefChecker
+	scopedTokenVerifier PrincipalClaimsVerifier
+	region              lease.Region
+	tracer              trace.Tracer
+	metrics             *Metrics
+	logger              *slog.Logger
 }
 
 var _ rpc.GateOpsHandler = (*GateOpsServer)(nil)
@@ -75,15 +79,17 @@ func NewGateOpsServer(cfg GateOpsServerConfig) (*GateOpsServer, error) {
 		logger = slog.Default()
 	}
 	return &GateOpsServer{
-		materializer:       cfg.Materializer,
-		committer:          cfg.Committer,
-		leaseRefresher:     cfg.LeaseRefresher,
-		hookEngine:         cfg.HookEngine,
-		mergeTokenVerifier: cfg.MergeTokenVerifier,
-		region:             lease.Region(strings.TrimSpace(cfg.Region)),
-		tracer:             tp.Tracer("stravin-node"),
-		metrics:            metrics,
-		logger:             logger,
+		materializer:        cfg.Materializer,
+		committer:           cfg.Committer,
+		leaseRefresher:      cfg.LeaseRefresher,
+		hookEngine:          cfg.HookEngine,
+		mergeTokenVerifier:  cfg.MergeTokenVerifier,
+		protectedRefs:       cfg.ProtectedRefs,
+		scopedTokenVerifier: cfg.ScopedTokenVerifier,
+		region:              lease.Region(strings.TrimSpace(cfg.Region)),
+		tracer:              tp.Tracer("stravin-node"),
+		metrics:             metrics,
+		logger:              logger,
 	}, nil
 }
 
@@ -216,10 +222,42 @@ func (s *GateOpsServer) handleAtomicRefCAS(
 		gateAuth = verified
 	}
 
+	if s.protectedRefs != nil {
+		for _, c := range cmds {
+			if strings.HasPrefix(c.RefName, GateRefPrefix) {
+				continue
+			}
+			protected, protErr := s.protectedRefs.IsProtectedRef(ctx, repoKey, repoMeta, c.RefName)
+			if protErr != nil {
+				return nil, status.Errorf(codes.FailedPrecondition, "gateops: MERGE_TOKEN_REQUIRED: check protected ref %s: %v", c.RefName, protErr)
+			}
+			if protected && (gateAuth == nil || !gateAuth.Verified || gateAuth.TargetRef != c.RefName) {
+				return nil, status.Errorf(codes.PermissionDenied, "gateops: MERGE_TOKEN_REQUIRED: protected ref %s requires a valid Gate Merge Token", c.RefName)
+			}
+		}
+	}
+
+	// ADR-0007 §0.2 step 6 & §5.1: a valid Gate Merge Token skips principal-claims
+	// resolution altogether (svc:stravin-gate + gate_authorization is the whole identity).
+	var principalClaims *wasm.PrincipalClaims
+	if gateAuth == nil || !gateAuth.Verified {
+		if scopedTok := rpc.ScopedTokenFromContext(ctx); scopedTok != "" && s.scopedTokenVerifier != nil {
+			claims, claimsErr := s.scopedTokenVerifier.VerifyPrincipalClaims(ctx, scopedTok, repoKey)
+			if claimsErr != nil {
+				return nil, status.Errorf(codes.PermissionDenied, "gateops: invalid scoped principal token: %v", claimsErr)
+			}
+			principalClaims = claims
+			if claims != nil && claims.ActorID != "" {
+				actorID = claims.ActorID
+			}
+		}
+	}
+
 	pushCtx := buildWasmPushContextWithOptions(pushContextOptions{
 		Repo:              repoKey,
 		Meta:              repoMeta,
 		ActorID:           actorID,
+		Principal:         principalClaims,
 		Operation:         wasm.OperationAtomicRefCAS,
 		GateAuthorization: gateAuth,
 		Updates:           cmds,
@@ -237,6 +275,11 @@ func (s *GateOpsServer) handleAtomicRefCAS(
 		commitEpoch = repoMeta.FailoverEpoch
 	}
 
+	var decisionID string
+	if gateAuth != nil && gateAuth.Verified {
+		decisionID = gateAuth.DecisionID
+	}
+
 	if _, err := s.committer.CommitPush(ctx, ddb.CommitPushInput{
 		Repo:           repoKey,
 		RefShards:      repoMeta.RefShards,
@@ -244,9 +287,14 @@ func (s *GateOpsServer) handleAtomicRefCAS(
 		Epoch:          commitEpoch,
 		OriginRegion:   originRegion,
 		TraceParent:    telemetry.TraceparentFromContext(ctx),
+		DecisionID:     decisionID,
 		ObjectFormat:   objFormat,
 		Updates:        cmds,
+		MergeTokenJTI:  mergeTokenJTIFromAuth(gateAuth),
 	}); err != nil {
+		if errors.Is(err, ddb.ErrMergeTokenReplayed) {
+			return nil, status.Error(codes.PermissionDenied, "gateops: MERGE_TOKEN_INVALID: merge token jti already used")
+		}
 		if errors.Is(err, ddb.ErrRefCASConflict) {
 			return nil, status.Errorf(codes.FailedPrecondition, "gateops: REF_CONFLICT while committing %s", repoKey)
 		}

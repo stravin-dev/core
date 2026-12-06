@@ -165,18 +165,24 @@ func (u RefUpdate) EffectiveNewOIDHex() string {
 // GateAuthorization carries verified Gate Merge Token authorization claims
 // attached to a protected-ref transition (ADR-0007 §0.2, §5.1).
 type GateAuthorization struct {
-	Verified   bool   `json:"verified"`
-	DecisionID string `json:"decision_id,omitempty"`
-	TargetRef  string `json:"target_ref,omitempty"`
+	Verified              bool   `json:"verified"`
+	DecisionID            string `json:"decision_id,omitempty"`
+	TargetRef             string `json:"target_ref,omitempty"`
+	EvaluatedHeadOID      string `json:"evaluated_head_oid,omitempty"`
+	EvaluatedPolicyDigest string `json:"evaluated_policy_digest,omitempty"`
+	JTI                   string `json:"-"`
+	ExpiresAt             int64  `json:"-"`
 }
 
-// PushContext describes the incoming Git ref-write operation evaluated by hooks.
+// PushContext describes the incoming Git ref-write operation evaluated by hooks (v3).
 type PushContext struct {
 	TenantID          string
 	RepoID            string
 	OrgID             string
 	AncestorOrgIDs    []string
 	ActorID           string
+	Principal         *PrincipalClaims
+	PushOptions       []string
 	Operation         string
 	ObjectFormat      string
 	GateAuthorization *GateAuthorization
