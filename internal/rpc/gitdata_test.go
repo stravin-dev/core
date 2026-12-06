@@ -176,6 +176,25 @@ func (h *fakeGitDataHandler) DeleteRef(ctx context.Context, req *rpc.DeleteRefRe
 	}, nil
 }
 
+func (h *fakeGitDataHandler) ListChangedPaths(ctx context.Context, _ *rpc.ListChangedPathsRequest, stream rpc.GitDataChangedPathsStream) error {
+	rk, err := tenant.RequireRepoKey(ctx)
+	if err != nil {
+		return status.Error(codes.Internal, err.Error())
+	}
+	h.gotRepoKey = rk
+	entries := []*rpc.ChangedPath{
+		{NewPath: "added.go", ChangeKind: "add"},
+		{OldPath: "old.go", NewPath: "renamed.go", ChangeKind: "rename"},
+		{OldPath: "deleted.go", ChangeKind: "delete"},
+	}
+	for _, e := range entries {
+		if err := stream.Send(e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (h *fakeGitDataHandler) CreateCommitAndUpdateRef(ctx context.Context, req *rpc.CreateCommitAndUpdateRefRequest) (*rpc.CreateCommitAndUpdateRefResponse, error) {
 	rk, err := tenant.RequireRepoKey(ctx)
 	if err != nil {

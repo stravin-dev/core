@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -87,13 +88,28 @@ type TreeChange struct {
 // PackReader implements ObjectReader over an in-memory ParsedPack with an optional
 // BaseResolver fallback for objects residing in older repository packs.
 type PackReader struct {
-	pack     *ParsedPack
-	fallback BaseResolver
+	pack       *ParsedPack
+	fallback   BaseResolver
+	entrySizes map[OID]int64
+
+	walkMu      sync.Mutex
+	commitWalks map[commitWalkKey]*commitWalkState
 }
 
 // NewPackReader creates a read-only PackReader backed by pack and optional fallback.
 func NewPackReader(pack *ParsedPack, fallback BaseResolver) *PackReader {
-	return &PackReader{pack: pack, fallback: fallback}
+	var sizes map[OID]int64
+	if pack != nil && len(pack.Entries) > 0 {
+		sizes = make(map[OID]int64, len(pack.Entries))
+		for _, e := range pack.Entries {
+			sizes[e.OID] = e.Size
+		}
+	}
+	return &PackReader{
+		pack:       pack,
+		fallback:   fallback,
+		entrySizes: sizes,
+	}
 }
 
 // ReadObject retrieves a Git object by OID from the pack or fallback store.
@@ -405,6 +421,26 @@ func (r *PackReader) loadTreeEntries(treeOID OID) ([]TreeEntry, error) {
 }
 
 func (r *PackReader) blobSize(oid OID) int64 {
+	if r.entrySizes != nil {
+		if sz, ok := r.entrySizes[oid]; ok {
+			return sz
+		}
+	}
+	if r.pack != nil {
+		if obj, ok := r.pack.Objects[oid]; ok {
+			if obj.Type != ObjBlob {
+				return 0
+			}
+			return int64(len(obj.Data))
+		}
+	}
+	if sr, ok := r.fallback.(ObjectSizeResolver); ok {
+		typ, sz, err := sr.ResolveSize(oid)
+		if err == nil && typ == ObjBlob {
+			return sz
+		}
+		return 0
+	}
 	typ, data, err := r.ReadObject(oid)
 	if err != nil || typ != ObjBlob {
 		return 0

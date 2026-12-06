@@ -17,11 +17,12 @@ import (
 // Engine executes Tier 1 synchronous Wasm hooks using a pure-Go wazero runtime
 // with pre-compiled module LRU caching, strict resource guardrails, and a bulkhead semaphore.
 type Engine struct {
-	loader   WasmLoader
-	store    HookConfigStore
-	cfg      EngineConfig
-	bulkhead *bulkhead
-	cache    *moduleCache
+	loader      WasmLoader
+	store       HookConfigStore
+	cfg         EngineConfig
+	bulkhead    *bulkhead
+	contentPool *ContentPool
+	cache       *moduleCache
 
 	rtMu     sync.Mutex
 	runtimes map[uint32]wazero.Runtime
@@ -30,14 +31,25 @@ type Engine struct {
 // NewEngine constructs a Tier 1 Wasm hook engine backed by narrow consumer interfaces.
 func NewEngine(loader WasmLoader, store HookConfigStore, cfg EngineConfig) *Engine {
 	norm := cfg.withDefaults()
-	return &Engine{
-		loader:   loader,
-		store:    store,
-		cfg:      norm,
-		bulkhead: newBulkhead(norm.MaxConcurrency),
-		cache:    newModuleCache(norm.ModuleCacheSize),
-		runtimes: make(map[uint32]wazero.Runtime),
+	pool := norm.ContentPool
+	if pool == nil {
+		pool = NewContentPool(ContentPoolConfig{})
 	}
+	return &Engine{
+		loader:      loader,
+		store:       store,
+		cfg:         norm,
+		bulkhead:    newBulkhead(norm.MaxConcurrency),
+		contentPool: pool,
+		cache:       newModuleCache(norm.ModuleCacheSize),
+		runtimes:    make(map[uint32]wazero.Runtime),
+	}
+}
+
+// ContentPool returns the dedicated native content-pass and signature worker pool,
+// which is isolated from the Wasm bulkhead semaphore.
+func (e *Engine) ContentPool() *ContentPool {
+	return e.contentPool
 }
 
 // Close releases all cached compiled modules and underlying wazero runtimes.
@@ -179,8 +191,9 @@ func (e *Engine) executeModule(
 	defer cancel()
 
 	state := &invocationState{
-		pushCtx: pushCtx,
-		reader:  newBudgetedObjectReader(reader, e.cfg.MaxCommitsWalked, e.cfg.MaxBlobBytesRead, e.cfg.MaxHostCalls),
+		pushCtx:     pushCtx,
+		reader:      newBudgetedObjectReader(reader, e.cfg.MaxCommitsWalked, e.cfg.MaxBlobBytesRead, e.cfg.MaxHostCalls),
+		contentPool: e.contentPool,
 	}
 	execCtx = context.WithValue(execCtx, invocationStateKey{}, state)
 

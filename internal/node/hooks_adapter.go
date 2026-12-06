@@ -125,17 +125,31 @@ func convertDDBHooks(ddbHooks []ddb.HookConfig) []wasm.HookConfig {
 
 // packObjectReaderAdapter adapts pack.ObjectReader to wasm.ObjectReader (GoF Adapter).
 type packObjectReaderAdapter struct {
-	inner pack.ObjectReader
+	inner       pack.ObjectReader
+	sigVerifier *wasm.SignatureVerifier
+	tenantID    string
 }
 
 var (
 	_ wasm.ObjectReader          = (*packObjectReaderAdapter)(nil)
 	_ wasm.ContextDiffTreeReader = (*packObjectReaderAdapter)(nil)
 	_ wasm.DualHashObjectReader  = (*packObjectReaderAdapter)(nil)
+	_ wasm.NewObjectReader       = (*packObjectReaderAdapter)(nil)
+	_ wasm.PagedCommitReader     = (*packObjectReaderAdapter)(nil)
+	_ wasm.SignatureStatusReader = (*packObjectReaderAdapter)(nil)
 )
 
 type packContextDiffTreeReader interface {
 	DiffTreeContext(ctx context.Context, oldTreeOID, newTreeOID pack.OID, limit uint32) ([]pack.TreeChange, error)
+}
+
+type packNewObjectReader interface {
+	WalkNewObjects(ctx context.Context, fn func(pack.NewObjectEntry) error) error
+	ListNewObjects(ctx context.Context, cursor string, limit uint32) (pack.NewObjectPage, error)
+}
+
+type packPagedCommitReader interface {
+	ListNewCommitsPaged(ctx context.Context, oldOID, newOID pack.OID, cursor string, limit uint32) (pack.CommitPage, error)
 }
 
 // NewPackObjectReaderAdapter wraps a pack.ObjectReader for HookHostABI consumption.
@@ -144,6 +158,19 @@ func NewPackObjectReaderAdapter(inner pack.ObjectReader) wasm.ObjectReader {
 		return nil
 	}
 	return &packObjectReaderAdapter{inner: inner}
+}
+
+// NewPackObjectReaderAdapterWithSignatures wraps a pack.ObjectReader with native commit
+// signature verification for HookHostABI v3 get_signature_status_v3 calls.
+func NewPackObjectReaderAdapterWithSignatures(inner pack.ObjectReader, sigVerifier *wasm.SignatureVerifier, tenantID string) wasm.ObjectReader {
+	if inner == nil {
+		return nil
+	}
+	return &packObjectReaderAdapter{
+		inner:       inner,
+		sigVerifier: sigVerifier,
+		tenantID:    tenantID,
+	}
 }
 
 func (a *packObjectReaderAdapter) ListNewCommits(oldOID, newOID [20]byte, limit uint32) ([]wasm.CommitMeta, error) {
@@ -282,4 +309,104 @@ func (a *packObjectReaderAdapter) ReadBlobChunkByHex(blobOIDHex string, offset u
 		return nil, err
 	}
 	return a.inner.ReadBlobChunk(oid, offset, maxBytes)
+}
+
+func (a *packObjectReaderAdapter) WalkNewObjects(ctx context.Context, fn func(wasm.NewObjectEntry) error) error {
+	r, ok := a.inner.(packNewObjectReader)
+	if !ok {
+		return nil
+	}
+	return r.WalkNewObjects(ctx, func(e pack.NewObjectEntry) error {
+		return fn(wasm.NewObjectEntry{
+			OIDHex:    e.OID.String(),
+			Path:      e.Path,
+			Type:      e.Type.String(),
+			Mode:      e.Mode,
+			SizeBytes: e.SizeBytes,
+		})
+	})
+}
+
+func (a *packObjectReaderAdapter) ListNewObjects(ctx context.Context, cursor string, limit uint32) (wasm.NewObjectPage, error) {
+	r, ok := a.inner.(packNewObjectReader)
+	if !ok {
+		return wasm.NewObjectPage{}, nil
+	}
+	page, err := r.ListNewObjects(ctx, cursor, limit)
+	if err != nil {
+		return wasm.NewObjectPage{}, err
+	}
+	objs := make([]wasm.NewObjectEntry, 0, len(page.Objects))
+	for _, e := range page.Objects {
+		objs = append(objs, wasm.NewObjectEntry{
+			OIDHex:    e.OID.String(),
+			Path:      e.Path,
+			Type:      e.Type.String(),
+			Mode:      e.Mode,
+			SizeBytes: e.SizeBytes,
+		})
+	}
+	return wasm.NewObjectPage{
+		Objects:    objs,
+		NextCursor: page.NextCursor,
+		HasMore:    page.HasMore,
+	}, nil
+}
+
+func (a *packObjectReaderAdapter) ListNewCommitsPaged(ctx context.Context, oldOIDHex, newOIDHex, cursor string, limit uint32) (wasm.CommitPage, error) {
+	oldOID, err := pack.ParseOID(oldOIDHex)
+	if err != nil {
+		return wasm.CommitPage{}, err
+	}
+	newOID, err := pack.ParseOID(newOIDHex)
+	if err != nil {
+		return wasm.CommitPage{}, err
+	}
+	r, ok := a.inner.(packPagedCommitReader)
+	if !ok {
+		commits, listErr := a.inner.ListNewCommits(oldOID, newOID, limit)
+		if listErr != nil {
+			return wasm.CommitPage{}, listErr
+		}
+		return wasm.CommitPage{Commits: convertCommits(commits)}, nil
+	}
+	page, err := r.ListNewCommitsPaged(ctx, oldOID, newOID, cursor, limit)
+	if err != nil {
+		return wasm.CommitPage{}, err
+	}
+	return wasm.CommitPage{
+		Commits:    convertCommits(page.Commits),
+		NextCursor: page.NextCursor,
+		HasMore:    page.HasMore,
+	}, nil
+}
+
+func (a *packObjectReaderAdapter) GetSignatureStatus(ctx context.Context, commitOIDHex string) (wasm.SignatureResult, error) {
+	if a.sigVerifier == nil {
+		return wasm.SignatureResult{
+			CommitOID: commitOIDHex,
+			Status:    wasm.SignatureUnknown,
+			Reason:    "signature verifier not configured",
+		}, nil
+	}
+	oid, err := pack.ParseOID(commitOIDHex)
+	if err != nil {
+		return wasm.SignatureResult{}, err
+	}
+	typ, raw, err := a.inner.ReadObject(oid)
+	if err != nil {
+		return wasm.SignatureResult{
+			CommitOID: commitOIDHex,
+			Status:    wasm.SignatureUnknown,
+			Reason:    err.Error(),
+		}, nil
+	}
+	if typ != pack.ObjCommit {
+		return wasm.SignatureResult{
+			CommitOID: commitOIDHex,
+			Status:    wasm.SignatureUnverified,
+			Reason:    "object is not a commit",
+		}, nil
+	}
+	return a.sigVerifier.VerifyCommit(ctx, a.tenantID, commitOIDHex, raw), nil
 }

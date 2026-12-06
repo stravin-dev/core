@@ -35,6 +35,8 @@ const (
 	GitDataMergeRefsMethod = "/" + GitDataServiceName + "/MergeRefs"
 	// GitDataDeleteRefMethod is the full gRPC method path for DeleteRef.
 	GitDataDeleteRefMethod = "/" + GitDataServiceName + "/DeleteRef"
+	// GitDataListChangedPathsMethod is the full gRPC method path for ListChangedPaths.
+	GitDataListChangedPathsMethod = "/" + GitDataServiceName + "/ListChangedPaths"
 	// GitDataCreateCommitAndUpdateRefMethod is the full gRPC method path for CreateCommitAndUpdateRef.
 	GitDataCreateCommitAndUpdateRefMethod = "/" + GitDataServiceName + "/CreateCommitAndUpdateRef"
 	// GitDataCodecName is the registered gRPC codec name for GitData JSON messages.
@@ -306,6 +308,36 @@ type DeleteRefResponse struct {
 	PreviousOID string `json:"previous_oid"`
 }
 
+// ListChangedPathsRequest requests a path-only diff stream between base_oid and head_oid
+// (no hunks, no blob reads) for CODEOWNERS and Push-rule coverage (ADR-0007).
+type ListChangedPathsRequest struct {
+	TenantID string `json:"tenant_id"`
+	RepoID   string `json:"repo_id"`
+	BaseOID  string `json:"base_oid,omitempty"`
+	HeadOID  string `json:"head_oid"`
+	ThreeDot bool   `json:"three_dot,omitempty"`
+	MaxPaths uint32 `json:"max_paths,omitempty"` // default 100,000; hard ceiling
+}
+
+// ChangedPath describes a single changed path streamed by GitData.ListChangedPaths.
+type ChangedPath struct {
+	OldPath    string `json:"old_path,omitempty"` // empty on add
+	NewPath    string `json:"new_path,omitempty"` // empty on delete
+	ChangeKind string `json:"change_kind"`        // "add" | "modify" | "delete" | "rename"
+}
+
+// GitDataChangedPathsStream is the server-side stream for ListChangedPaths responses.
+type GitDataChangedPathsStream interface {
+	Send(*ChangedPath) error
+	Context() context.Context
+}
+
+// GitDataChangedPathsClientStream is the client-side stream for ListChangedPaths responses.
+type GitDataChangedPathsClientStream interface {
+	Recv() (*ChangedPath, error)
+	Context() context.Context
+}
+
 // CommitFileChange describes a file addition, modification, or deletion in CreateCommitAndUpdateRef.
 type CommitFileChange struct {
 	Path    string `json:"path"`
@@ -359,6 +391,7 @@ type GitDataHandler interface {
 	InitRepo(ctx context.Context, req *InitRepoRequest) (*InitRepoResponse, error)
 	MergeRefs(ctx context.Context, req *MergeRefsRequest) (*MergeRefsResponse, error)
 	DeleteRef(ctx context.Context, req *DeleteRefRequest) (*DeleteRefResponse, error)
+	ListChangedPaths(ctx context.Context, req *ListChangedPathsRequest, stream GitDataChangedPathsStream) error
 	CreateCommitAndUpdateRef(ctx context.Context, req *CreateCommitAndUpdateRefRequest) (*CreateCommitAndUpdateRefResponse, error)
 }
 
@@ -372,6 +405,7 @@ type GitDataClient interface {
 	InitRepo(ctx context.Context, req *InitRepoRequest, opts ...grpc.CallOption) (*InitRepoResponse, error)
 	MergeRefs(ctx context.Context, req *MergeRefsRequest, opts ...grpc.CallOption) (*MergeRefsResponse, error)
 	DeleteRef(ctx context.Context, req *DeleteRefRequest, opts ...grpc.CallOption) (*DeleteRefResponse, error)
+	ListChangedPaths(ctx context.Context, req *ListChangedPathsRequest, opts ...grpc.CallOption) (GitDataChangedPathsClientStream, error)
 	CreateCommitAndUpdateRef(ctx context.Context, req *CreateCommitAndUpdateRefRequest, opts ...grpc.CallOption) (*CreateCommitAndUpdateRefResponse, error)
 }
 
@@ -446,6 +480,27 @@ func (a gitDataBlobClientStreamAdapter) Recv() (*BlobChunk, error) {
 
 func (a gitDataBlobClientStreamAdapter) Context() context.Context { return a.stream.Context() }
 
+type gitDataChangedPathsServerStreamAdapter struct {
+	ctx    context.Context
+	stream grpc.ServerStream
+}
+
+func (a gitDataChangedPathsServerStreamAdapter) Send(p *ChangedPath) error {
+	return a.stream.SendMsg(p)
+}
+func (a gitDataChangedPathsServerStreamAdapter) Context() context.Context { return a.ctx }
+
+type gitDataChangedPathsClientStreamAdapter struct {
+	stream grpc.ClientStream
+}
+
+func (a gitDataChangedPathsClientStreamAdapter) Recv() (*ChangedPath, error) {
+	p := new(ChangedPath)
+	return p, a.stream.RecvMsg(p)
+}
+
+func (a gitDataChangedPathsClientStreamAdapter) Context() context.Context { return a.stream.Context() }
+
 // RegisterGitDataServer registers handler on s under GitDataServiceName.
 func RegisterGitDataServer(s grpc.ServiceRegistrar, h GitDataHandler) {
 	s.RegisterService(&grpc.ServiceDesc{
@@ -491,6 +546,12 @@ func RegisterGitDataServer(s grpc.ServiceRegistrar, h GitDataHandler) {
 				ServerStreams: true,
 				ClientStreams: false,
 				Handler:       gitDataGetBlobHandler,
+			},
+			{
+				StreamName:    "ListChangedPaths",
+				ServerStreams: true,
+				ClientStreams: false,
+				Handler:       gitDataListChangedPathsHandler,
 			},
 		},
 	}, h)
@@ -695,6 +756,21 @@ func gitDataGetBlobHandler(srv any, stream grpc.ServerStream) error {
 	})
 }
 
+func gitDataListChangedPathsHandler(srv any, stream grpc.ServerStream) error {
+	in := new(ListChangedPathsRequest)
+	if err := stream.RecvMsg(in); err != nil {
+		return err
+	}
+	authedCtx, _, err := AuthorizeGitDataContext(stream.Context(), in.TenantID, in.RepoID)
+	if err != nil {
+		return err
+	}
+	return srv.(GitDataHandler).ListChangedPaths(authedCtx, in, gitDataChangedPathsServerStreamAdapter{
+		ctx:    authedCtx,
+		stream: stream,
+	})
+}
+
 type grpcGitDataClient struct {
 	cc grpc.ClientConnInterface
 }
@@ -841,6 +917,33 @@ func (c *grpcGitDataClient) DeleteRef(ctx context.Context, req *DeleteRefRequest
 		return nil, err
 	}
 	return out, nil
+}
+
+func (c *grpcGitDataClient) ListChangedPaths(ctx context.Context, req *ListChangedPathsRequest, opts ...grpc.CallOption) (GitDataChangedPathsClientStream, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "rpc: ListChangedPaths request is nil")
+	}
+	outCtx, err := ensureGitDataOutgoingMetadata(ctx, req.TenantID, req.RepoID)
+	if err != nil {
+		return nil, err
+	}
+	desc := &grpc.StreamDesc{
+		StreamName:    "ListChangedPaths",
+		ServerStreams: true,
+		ClientStreams: false,
+	}
+	callOpts := append([]grpc.CallOption{grpc.ForceCodec(GitDataCodec())}, opts...)
+	cs, err := c.cc.NewStream(outCtx, desc, GitDataListChangedPathsMethod, callOpts...)
+	if err != nil {
+		return nil, err
+	}
+	if err := cs.SendMsg(req); err != nil {
+		return nil, err
+	}
+	if err := cs.CloseSend(); err != nil {
+		return nil, err
+	}
+	return gitDataChangedPathsClientStreamAdapter{stream: cs}, nil
 }
 
 func (c *grpcGitDataClient) CreateCommitAndUpdateRef(ctx context.Context, req *CreateCommitAndUpdateRefRequest, opts ...grpc.CallOption) (*CreateCommitAndUpdateRefResponse, error) {
