@@ -7,7 +7,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,11 +19,19 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
+	"stravin.dev/core/internal/cache"
+	"stravin.dev/core/internal/gitexec"
 	"stravin.dev/core/internal/hooks/ruleset"
 	"stravin.dev/core/internal/hooks/wasm"
+	"stravin.dev/core/internal/lease"
 	"stravin.dev/core/internal/pack"
+	"stravin.dev/core/internal/rpc"
 	"stravin.dev/core/internal/storage/ddb"
+	"stravin.dev/core/internal/telemetry"
 	"stravin.dev/core/internal/tenant"
 )
 
@@ -661,5 +673,363 @@ func TestPhase6_Benchmark2b_100Commits100Rules200kRepo(t *testing.T) {
 	t.Logf("ADR-0007 §8.2 Benchmark 2b (100 commits x 100 rules on 200k-file repo via native RulesetEvaluator): median=%v samples=%v (budget < 50ms)", median, durations)
 	if median >= 50*time.Millisecond {
 		t.Fatalf("Benchmark 2b median took %v, exceeds ADR-0007 §8.2 budget (< 50 ms)", median)
+	}
+}
+
+// TestPhase6_Contract_FastForwardMergeRefsAndAtomicRefCASEnforceRepoBackedRules verifies that
+// fast-forward MergeRefs (len(PackBytes) == 0) and non-gate AtomicRefCAS both pass a repo-backed
+// ObjectReader with SignatureVerifier so non_fast_forward, required_signatures, and A4 metadata
+// rules are genuinely enforced without breaking legitimate Gate-authenticated merges.
+func TestPhase6_Contract_FastForwardMergeRefsAndAtomicRefCASEnforceRepoBackedRules(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("ssh.NewSignerFromKey: %v", err)
+	}
+	fp := ssh.FingerprintSHA256(signer.PublicKey())
+	sigVerifier := wasm.NewSignatureVerifier(wasm.SignatureVerifierConfig{
+		Resolver: staticKeyResolver{
+			keys: map[string]wasm.SigningKey{
+				"acme:" + fp: {
+					TenantID:       "acme",
+					KeyFingerprint: fp,
+					KeyType:        "ssh",
+					PublicKey:      string(ssh.MarshalAuthorizedKey(signer.PublicKey())),
+					PrincipalID:    "usr_dev",
+				},
+			},
+		},
+	})
+
+	// Build a real Git repo with base, unsigned FF, signed bad-msg FF, signed good FF, and divergent commits.
+	workDir := t.TempDir()
+	runGit := func(stdin string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = workDir
+		if stdin != "" {
+			cmd.Stdin = strings.NewReader(stdin)
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit("", "init", "-b", "main")
+	blobOID := runGit("hello\n", "hash-object", "-t", "blob", "-w", "--stdin")
+	treeOID := runGit(fmt.Sprintf("100644 blob %s\tREADME.md\n", blobOID), "mktree")
+	baseOID := runGit(fmt.Sprintf("tree %s\nauthor Dev <dev@acme.io> 1000 +0000\ncommitter Dev <dev@acme.io> 1000 +0000\n\ninitial commit\n", treeOID), "hash-object", "-t", "commit", "-w", "--stdin")
+
+	writeCommit := func(parent, msg string, sign bool) string {
+		var parentLine string
+		if parent != "" {
+			parentLine = "parent " + parent + "\n"
+		}
+		if !sign {
+			raw := fmt.Sprintf("tree %s\n%sauthor Dev <dev@acme.io> 1001 +0000\ncommitter Dev <dev@acme.io> 1001 +0000\n\n%s", treeOID, parentLine, msg)
+			return runGit(raw, "hash-object", "-t", "commit", "-w", "--stdin")
+		}
+		payload := fmt.Sprintf("tree %s\n%sauthor Dev <dev@acme.io> 1001 +0000\ncommitter Dev <dev@acme.io> 1001 +0000\n\n%s", treeOID, parentLine, msg)
+		armor := strings.ReplaceAll(makePhase6SSHSIGArmor(t, signer, []byte(payload)), "\n", "\n ")
+		raw := fmt.Sprintf("tree %s\n%sauthor Dev <dev@acme.io> 1001 +0000\ncommitter Dev <dev@acme.io> 1001 +0000\ngpgsig %s\n\n%s", treeOID, parentLine, armor, msg)
+		return runGit(raw, "hash-object", "-t", "commit", "-w", "--stdin")
+	}
+
+	unsignedFF := writeCommit(baseOID, "feat: unsigned ff\n", false)
+	signedBadMsgFF := writeCommit(baseOID, "wip: bad prefix\n", true)
+	signedGoodFF := writeCommit(baseOID, "feat: signed ff commit\n", true)
+	signedGoodFF2 := writeCommit(signedGoodFF, "feat: signed ff commit 2\n", true)
+	divergentSignedGood := writeCommit("", "feat: divergent root\n", true)
+
+	for ref, oid := range map[string]string{
+		"refs/heads/main":          baseOID,
+		"refs/heads/release/1.0":   baseOID,
+		"refs/heads/release/2.0":   baseOID,
+		"refs/heads/feat-unsigned": unsignedFF,
+		"refs/heads/feat-badmsg":   signedBadMsgFF,
+		"refs/heads/feat-good":     signedGoodFF,
+		"refs/heads/feat-good-2":   signedGoodFF2,
+		"refs/heads/feat-diverge":  divergentSignedGood,
+	} {
+		runGit("", "update-ref", ref, oid)
+	}
+	runGit("", "repack", "-a", "-d")
+
+	packDir := filepath.Join(workDir, ".git", "objects", "pack")
+	packFiles, err := filepath.Glob(filepath.Join(packDir, "*.pack"))
+	if err != nil || len(packFiles) == 0 {
+		t.Fatalf("glob pack files: %v (count=%d)", err, len(packFiles))
+	}
+	packBytes, err := os.ReadFile(packFiles[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxBytes, err := os.ReadFile(strings.TrimSuffix(packFiles[0], ".pack") + ".idx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(packBytes)
+	packID := hex.EncodeToString(sum[:])
+
+	rk, err := tenant.NewRepoKey("acme", "ff-rules-repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaStore := newFakeMetadataStore()
+	metaStore.PutMeta(ddb.RepoMeta{
+		Repo:            rk,
+		HomeRegion:      "us-east-1",
+		FailoverEpoch:   1,
+		RefShards:       1,
+		ManifestShards:  1,
+		WriteState:      lease.ModeActive,
+		DefaultBranch:   "refs/heads/main",
+		RefVersion:      1,
+		ManifestVersion: 1,
+	})
+	metaStore.SetRefs(rk, []ddb.RefState{
+		{Repo: rk, RefName: "refs/heads/main", OID: baseOID},
+		{Repo: rk, RefName: "refs/heads/release/1.0", OID: baseOID},
+		{Repo: rk, RefName: "refs/heads/release/2.0", OID: baseOID},
+		{Repo: rk, RefName: "refs/heads/feat-unsigned", OID: unsignedFF},
+		{Repo: rk, RefName: "refs/heads/feat-badmsg", OID: signedBadMsgFF},
+		{Repo: rk, RefName: "refs/heads/feat-good", OID: signedGoodFF},
+		{Repo: rk, RefName: "refs/heads/feat-good-2", OID: signedGoodFF2},
+		{Repo: rk, RefName: "refs/heads/feat-diverge", OID: divergentSignedGood},
+	})
+	metaStore.AddManifest(rk, 0, ddb.PackManifest{
+		Repo:      rk,
+		ULID:      "01JDF8Z7Q2K9M4N6P8R0T2V4W6",
+		PackID:    packID,
+		SizeBytes: int64(len(packBytes)),
+		Status:    ddb.PackStatusActive,
+	})
+	packFetcher := newFakePackFetcher()
+	packFetcher.Put(packID, packBytes, idxBytes)
+
+	nvmeCache, err := cache.New(cache.Config{Root: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitExec := gitexec.NewSubprocessExecutor(gitexec.Config{DefaultTimeout: 10 * time.Second})
+	mat, err := NewMaterializer(MaterializerConfig{
+		Meta:                    metaStore,
+		Packs:                   packFetcher,
+		Cache:                   nvmeCache,
+		GitExecutor:             gitExec,
+		Telemetry:               telemetry.NewNoopProvider(),
+		AuxIndexRefreshInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mat.Close()
+
+	policy := ruleset.PolicyData{
+		SchemaVersion: ruleset.PolicySchemaVersionV1,
+		TenantID:      "acme",
+		ScopeType:     ruleset.ScopeTypeRepo,
+		ScopeID:       "ff-rules-repo",
+		Rulesets: []ruleset.Ruleset{
+			{
+				RulesetID:      "rs-release-rules",
+				PolicyVersion:  1,
+				TargetCategory: ruleset.CategoryBranch,
+				Enforcement:    ruleset.EnforcementActive,
+				RefSelector:    ruleset.RefSelector{Include: []string{"refs/heads/release/*"}},
+				Rules: []ruleset.Rule{
+					{RuleID: "r-nff", Type: ruleset.RuleNonFastForward, BypassPolicy: ruleset.BypassPolicyNone},
+					{RuleID: "r-sig", Type: ruleset.RuleRequiredSignatures, BypassPolicy: ruleset.BypassPolicyNone},
+					{RuleID: "r-msg", Type: ruleset.RuleCommitMessagePattern, BypassPolicy: ruleset.BypassPolicyNone, Params: ruleset.RuleParams{Operator: "starts_with", Pattern: "feat:"}},
+				},
+			},
+			{
+				RulesetID:      "rs-main-protected",
+				PolicyVersion:  1,
+				TargetCategory: ruleset.CategoryBranch,
+				Enforcement:    ruleset.EnforcementActive,
+				RefSelector:    ruleset.RefSelector{Include: []string{"refs/heads/main"}},
+				Rules: []ruleset.Rule{
+					{RuleID: "r-main-pr", Type: ruleset.RulePullRequestApprovals, BypassPolicy: ruleset.BypassPolicyNone},
+					{RuleID: "r-main-nff", Type: ruleset.RuleNonFastForward, BypassPolicy: ruleset.BypassPolicyNone},
+					{RuleID: "r-main-sig", Type: ruleset.RuleRequiredSignatures, BypassPolicy: ruleset.BypassPolicyNone},
+					{RuleID: "r-main-msg", Type: ruleset.RuleCommitMessagePattern, BypassPolicy: ruleset.BypassPolicyNone, Params: ruleset.RuleParams{Operator: "starts_with", Pattern: "feat:"}},
+				},
+			},
+		},
+	}
+	composite := buildPhase6EvaluatorForPolicy(t, policy, nil)
+
+	gatePriv, gateKS := newEd25519KeySet(t, "gate-k1")
+	defer gateKS.Close()
+	mergeVerifier, err := NewJWKSGateMergeTokenVerifier(JWKSGateMergeTokenVerifierConfig{
+		KeyProvider: gateKS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	protected := &staticProtectedRefChecker{protected: map[string]bool{"refs/heads/main": true}}
+	committer := &jtiEnforcingCommitter{
+		inner:    &fakeMergeCommitter{metaStore: metaStore},
+		usedJTIs: make(map[string]struct{}),
+	}
+
+	gitDataSrv, err := NewGitDataServer(GitDataServerConfig{
+		Materializer:       mat,
+		GitDataExec:        gitExec,
+		Cache:              nvmeCache,
+		Packs:              &fakeInitPackStore{fetcher: packFetcher},
+		Committer:          committer,
+		HookEngine:         composite,
+		SignatureVerifier:  sigVerifier,
+		MergeTokenVerifier: mergeVerifier,
+		ProtectedRefs:      protected,
+		Region:             "us-east-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateOpsSrv, err := NewGateOpsServer(GateOpsServerConfig{
+		Materializer:       mat,
+		Committer:          committer,
+		HookEngine:         composite,
+		SignatureVerifier:  sigVerifier,
+		MergeTokenVerifier: mergeVerifier,
+		ProtectedRefs:      protected,
+		Region:             "us-east-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
+		rpc.HeaderTenantID, "acme",
+		rpc.HeaderRepoID, "ff-rules-repo",
+		rpc.HeaderActorID, "usr_dev",
+	))
+
+	// 1. Fast-forward MergeRefs (rebase strategy, len(PackBytes) == 0) rejects unsigned commit.
+	_, err = gitDataSrv.MergeRefs(ctx, &rpc.MergeRefsRequest{
+		TenantID: "acme", RepoID: "ff-rules-repo",
+		BaseRef: "refs/heads/release/1.0", HeadRef: "refs/heads/feat-unsigned",
+		Strategy: "rebase",
+	})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "VERIFIED") {
+		t.Fatalf("FF MergeRefs(unsigned) err = %v, want FailedPrecondition mentioning VERIFIED", err)
+	}
+
+	// 2. Fast-forward MergeRefs rejects signed commit violating commit_message_pattern.
+	_, err = gitDataSrv.MergeRefs(ctx, &rpc.MergeRefsRequest{
+		TenantID: "acme", RepoID: "ff-rules-repo",
+		BaseRef: "refs/heads/release/1.0", HeadRef: "refs/heads/feat-badmsg",
+		Strategy: "rebase",
+	})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "commit") {
+		t.Fatalf("FF MergeRefs(bad msg) err = %v, want FailedPrecondition mentioning commit message", err)
+	}
+
+	// 3. Fast-forward MergeRefs succeeds for validly signed, compliant commit.
+	ffResp, err := gitDataSrv.MergeRefs(ctx, &rpc.MergeRefsRequest{
+		TenantID: "acme", RepoID: "ff-rules-repo",
+		BaseRef: "refs/heads/release/1.0", HeadRef: "refs/heads/feat-good",
+		Strategy: "rebase",
+	})
+	if err != nil || ffResp.MergeCommitOID != signedGoodFF {
+		t.Fatalf("FF MergeRefs(signed good) = (%+v, %v), want %s", ffResp, err, signedGoodFF)
+	}
+
+	// 4. Non-gate AtomicRefCAS rejects non-fast-forward update.
+	_, err = gateOpsSrv.AtomicRefCAS(ctx, &rpc.AtomicRefCASRequest{
+		TenantID: "acme", RepoID: "ff-rules-repo", ExpectedEpoch: 1,
+		Updates: []rpc.RefTransition{{RefName: "refs/heads/release/2.0", OldOID: baseOID, NewOID: divergentSignedGood}},
+	})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "non-fast-forward") {
+		t.Fatalf("AtomicRefCAS(non-ff) err = %v, want FailedPrecondition mentioning non-fast-forward", err)
+	}
+
+	// 5. Non-gate AtomicRefCAS rejects unsigned commit.
+	_, err = gateOpsSrv.AtomicRefCAS(ctx, &rpc.AtomicRefCASRequest{
+		TenantID: "acme", RepoID: "ff-rules-repo", ExpectedEpoch: 1,
+		Updates: []rpc.RefTransition{{RefName: "refs/heads/release/2.0", OldOID: baseOID, NewOID: unsignedFF}},
+	})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "VERIFIED") {
+		t.Fatalf("AtomicRefCAS(unsigned) err = %v, want FailedPrecondition mentioning VERIFIED", err)
+	}
+
+	// 6. Non-gate AtomicRefCAS rejects signed commit violating commit_message_pattern.
+	_, err = gateOpsSrv.AtomicRefCAS(ctx, &rpc.AtomicRefCASRequest{
+		TenantID: "acme", RepoID: "ff-rules-repo", ExpectedEpoch: 1,
+		Updates: []rpc.RefTransition{{RefName: "refs/heads/release/2.0", OldOID: baseOID, NewOID: signedBadMsgFF}},
+	})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "commit") {
+		t.Fatalf("AtomicRefCAS(bad msg) err = %v, want FailedPrecondition mentioning commit message", err)
+	}
+
+	// 7. Non-gate AtomicRefCAS succeeds for validly signed, compliant FF commit.
+	casResp, err := gateOpsSrv.AtomicRefCAS(ctx, &rpc.AtomicRefCASRequest{
+		TenantID: "acme", RepoID: "ff-rules-repo", ExpectedEpoch: 1,
+		Updates: []rpc.RefTransition{{RefName: "refs/heads/release/2.0", OldOID: baseOID, NewOID: signedGoodFF}},
+	})
+	if err != nil || !casResp.Committed {
+		t.Fatalf("AtomicRefCAS(signed good) = (%+v, %v), want committed", casResp, err)
+	}
+
+	// 8. Legitimate Gate-authenticated fast-forward MergeRefs on protected refs/heads/main succeeds.
+	gateCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
+		rpc.HeaderTenantID, "acme",
+		rpc.HeaderRepoID, "ff-rules-repo",
+		rpc.HeaderActorID, ServiceActorGate,
+	))
+	now := time.Now().UTC().Unix()
+	mergeTok := signMergeToken(t, "gate-k1", gatePriv, GateMergeTokenClaims{
+		Iss:                   DefaultGateMergeTokenIssuer,
+		TenantID:              "acme",
+		RepoID:                "ff-rules-repo",
+		TargetRef:             "refs/heads/main",
+		ExpectedBaseOID:       baseOID,
+		EvaluatedHeadOID:      signedGoodFF,
+		ResultOID:             signedGoodFF,
+		DecisionID:            "dec_ff_merge_1",
+		EvaluatedPolicyDigest: "epd_ff_1",
+		JTI:                   "jti_ff_merge_1",
+		IAT:                   int64Ptr(now),
+		Exp:                   int64Ptr(now + 60),
+	})
+	gateMergeResp, err := gitDataSrv.MergeRefs(gateCtx, &rpc.MergeRefsRequest{
+		TenantID: "acme", RepoID: "ff-rules-repo",
+		BaseRef: "refs/heads/main", HeadRef: "refs/heads/feat-good",
+		Strategy: "rebase", MergeToken: mergeTok,
+	})
+	if err != nil || gateMergeResp.MergeCommitOID != signedGoodFF {
+		t.Fatalf("Gate MergeRefs(signed good) = (%+v, %v), want %s", gateMergeResp, err, signedGoodFF)
+	}
+
+	// 9. Legitimate Gate-authenticated AtomicRefCAS on protected refs/heads/main succeeds.
+	casTok := signMergeToken(t, "gate-k1", gatePriv, GateMergeTokenClaims{
+		Iss:                   DefaultGateMergeTokenIssuer,
+		TenantID:              "acme",
+		RepoID:                "ff-rules-repo",
+		TargetRef:             "refs/heads/main",
+		ExpectedBaseOID:       signedGoodFF,
+		EvaluatedHeadOID:      signedGoodFF2,
+		ResultOID:             signedGoodFF2,
+		DecisionID:            "dec_ff_cas_2",
+		EvaluatedPolicyDigest: "epd_ff_2",
+		JTI:                   "jti_ff_cas_2",
+		IAT:                   int64Ptr(now),
+		Exp:                   int64Ptr(now + 60),
+	})
+	gateCASResp, err := gateOpsSrv.AtomicRefCAS(gateCtx, &rpc.AtomicRefCASRequest{
+		TenantID: "acme", RepoID: "ff-rules-repo", ExpectedEpoch: 1,
+		MergeToken: casTok,
+		Updates:    []rpc.RefTransition{{RefName: "refs/heads/main", OldOID: signedGoodFF, NewOID: signedGoodFF2}},
+	})
+	if err != nil || !gateCASResp.Committed {
+		t.Fatalf("Gate AtomicRefCAS(signed good 2) = (%+v, %v), want committed", gateCASResp, err)
 	}
 }

@@ -816,3 +816,133 @@ func TestEvaluator_OverCapBudgetDegradation(t *testing.T) {
 		t.Fatalf("protected tag over-cap signature check must reject with INLINE_EVALUATION_BUDGET_EXCEEDED, got res=%+v err=%v", resTagSig, err)
 	}
 }
+
+func TestEvaluator_FailClosedWhenReaderNilOnNonDelete(t *testing.T) {
+	cases := []struct {
+		name      string
+		category  string
+		selector  string
+		rule      Rule
+		update    RefUpdate
+		wantAllow bool
+	}{
+		{
+			name:     "non_fast_forward_update_nil_reader",
+			category: CategoryBranch,
+			selector: "refs/heads/main",
+			rule:     Rule{RuleID: "r-nff", Type: RuleNonFastForward, BypassPolicy: BypassPolicyNone},
+			update:   RefUpdate{Ref: "refs/heads/main", OldOIDHex: oidA, NewOIDHex: oidB},
+		},
+		{
+			name:     "branch_required_signatures_nil_reader",
+			category: CategoryBranch,
+			selector: "refs/heads/main",
+			rule:     Rule{RuleID: "r-sig", Type: RuleRequiredSignatures, BypassPolicy: BypassPolicyNone},
+			update:   RefUpdate{Ref: "refs/heads/main", OldOIDHex: oidA, NewOIDHex: oidB},
+		},
+		{
+			name:     "tag_required_signatures_nil_reader",
+			category: CategoryTag,
+			selector: "refs/tags/v*",
+			rule:     Rule{RuleID: "r-tag-sig", Type: RuleRequiredSignatures, BypassPolicy: BypassPolicyNone},
+			update:   RefUpdate{Ref: "refs/tags/v1.0.0", OldOIDHex: ddb.ZeroOID, NewOIDHex: oidB},
+		},
+		{
+			name:     "required_linear_history_nil_reader",
+			category: CategoryBranch,
+			selector: "refs/heads/main",
+			rule:     Rule{RuleID: "r-linear", Type: RuleRequiredLinearHistory, BypassPolicy: BypassPolicyNone},
+			update:   RefUpdate{Ref: "refs/heads/main", OldOIDHex: oidA, NewOIDHex: oidB},
+		},
+		{
+			name:     "required_signoff_nil_reader",
+			category: CategoryBranch,
+			selector: "refs/heads/main",
+			rule:     Rule{RuleID: "r-signoff", Type: RuleRequiredSignoff, BypassPolicy: BypassPolicyNone},
+			update:   RefUpdate{Ref: "refs/heads/main", OldOIDHex: oidA, NewOIDHex: oidB},
+		},
+		{
+			name:     "commit_message_pattern_nil_reader",
+			category: CategoryBranch,
+			selector: "refs/heads/main",
+			rule:     Rule{RuleID: "r-msg", Type: RuleCommitMessagePattern, BypassPolicy: BypassPolicyNone, Params: RuleParams{Operator: "starts_with", Pattern: "feat:"}},
+			update:   RefUpdate{Ref: "refs/heads/main", OldOIDHex: oidA, NewOIDHex: oidB},
+		},
+		{
+			name:     "commit_author_email_pattern_nil_reader",
+			category: CategoryBranch,
+			selector: "refs/heads/main",
+			rule:     Rule{RuleID: "r-author", Type: RuleCommitAuthorEmailPattern, BypassPolicy: BypassPolicyNone, Params: RuleParams{Operator: "ends_with", Pattern: "@acme.io"}},
+			update:   RefUpdate{Ref: "refs/heads/main", OldOIDHex: oidA, NewOIDHex: oidB},
+		},
+		{
+			name:     "commit_committer_email_pattern_nil_reader",
+			category: CategoryBranch,
+			selector: "refs/heads/main",
+			rule:     Rule{RuleID: "r-committer", Type: RuleCommitterEmailPattern, BypassPolicy: BypassPolicyNone, Params: RuleParams{Operator: "contains", Pattern: "acme.io"}},
+			update:   RefUpdate{Ref: "refs/heads/main", OldOIDHex: oidA, NewOIDHex: oidB},
+		},
+		{
+			name:     "push_content_rule_nil_reader",
+			category: CategoryPush,
+			selector: "",
+			rule:     Rule{RuleID: "r-push-ext", Type: RuleFileExtensionRestriction, BypassPolicy: BypassPolicyNone, Params: RuleParams{Extensions: []string{".exe"}}},
+			update:   RefUpdate{Ref: "refs/heads/feat/x", OldOIDHex: ddb.ZeroOID, NewOIDHex: oidB},
+		},
+		{
+			name:      "delete_ref_nil_reader_still_passes",
+			category:  CategoryBranch,
+			selector:  "refs/heads/*",
+			rule:      Rule{RuleID: "r-sig-del", Type: RuleRequiredSignatures, BypassPolicy: BypassPolicyNone},
+			update:    RefUpdate{Ref: "refs/heads/feat/x", OldOIDHex: oidA, NewOIDHex: ddb.ZeroOID},
+			wantAllow: true,
+		},
+		{
+			name:      "delete_ref_push_content_nil_reader_still_passes",
+			category:  CategoryPush,
+			selector:  "",
+			rule:      Rule{RuleID: "r-push-del", Type: RuleFileExtensionRestriction, BypassPolicy: BypassPolicyNone, Params: RuleParams{Extensions: []string{".exe"}}},
+			update:    RefUpdate{Ref: "refs/heads/feat/x", OldOIDHex: oidA, NewOIDHex: ddb.ZeroOID},
+			wantAllow: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rs := Ruleset{
+				RulesetID:      "rs-test",
+				PolicyVersion:  1,
+				TargetCategory: tc.category,
+				Enforcement:    EnforcementActive,
+				Rules:          []Rule{tc.rule},
+			}
+			if tc.selector != "" {
+				rs.RefSelector = RefSelector{Include: []string{tc.selector}}
+			}
+			eval := newTestEvaluatorWithPolicy(t, PolicyData{
+				SchemaVersion: PolicySchemaVersionV1,
+				TenantID:      "acme",
+				ScopeType:     ScopeTypeRepo,
+				ScopeID:       "core",
+				Rulesets:      []Ruleset{rs},
+			}, nil)
+
+			res, err := eval.Evaluate(context.Background(), EvalRequest{
+				TenantID:      "acme",
+				RepoID:        "core",
+				DefaultBranch: "refs/heads/main",
+				Operation:     wasm.OperationAtomicRefCAS,
+				Updates:       []RefUpdate{tc.update},
+			}, nil)
+			if err != nil {
+				t.Fatalf("Evaluate error = %v", err)
+			}
+			if res.Allowed != tc.wantAllow {
+				t.Fatalf("Allowed = %v, want %v (res=%+v)", res.Allowed, tc.wantAllow, res)
+			}
+			if !tc.wantAllow && !strings.Contains(res.Message, "reader unavailable") {
+				t.Fatalf("Message = %q, want mention of reader unavailable", res.Message)
+			}
+		})
+	}
+}

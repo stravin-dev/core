@@ -218,6 +218,8 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 			return nil, err
 		}
 		packReader = pack.NewPackReader(parsed, syncRes.Handle.BaseResolver())
+	} else {
+		packReader = pack.NewPackReader(nil, syncRes.Handle.BaseResolver())
 	}
 
 	if len(cmds) > 0 {

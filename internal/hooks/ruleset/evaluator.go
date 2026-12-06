@@ -183,8 +183,39 @@ func (e *Evaluator) evaluatePushRuleset(
 	if !rs.hasContentRules || rs.contentRules == nil {
 		return nil
 	}
+	hasNonDelete := false
+	for _, upd := range req.Updates {
+		if !ddb.IsZeroOID(upd.NewOIDHex) {
+			hasNonDelete = true
+			break
+		}
+	}
+	if !hasNonDelete {
+		for _, cr := range rs.rules {
+			if !isContentRuleType(cr.raw.Type) {
+				continue
+			}
+			recordPass(scope, rs, cr, "", result)
+		}
+		return nil
+	}
 	newObjReader, ok := reader.(wasm.NewObjectReader)
 	if !ok || newObjReader == nil {
+		for _, cr := range rs.rules {
+			if !isContentRuleType(cr.raw.Type) {
+				continue
+			}
+			recordFailureOrBypass(
+				scope,
+				rs,
+				cr,
+				"",
+				fmt.Sprintf("push content rule %s cannot be evaluated: object reader unavailable (fail closed)", cr.raw.Type),
+				req.Principal,
+				bypassReason,
+				result,
+			)
+		}
 		return nil
 	}
 
@@ -286,16 +317,21 @@ func (e *Evaluator) evaluateRefRuleset(
 				msg = fmt.Sprintf("updates to %s are restricted by ruleset %s", upd.Ref, rs.raw.RulesetID)
 			}
 		case RuleNonFastForward:
-			if isUpdate && upd.OldOIDHex != upd.NewOIDHex && reader != nil {
-				commits, overBudget, err := e.loadNewCommitsPaged(ctx, upd, reader, commitCache)
-				if err != nil {
-					return fmt.Errorf("hooks/ruleset: list commits for non_fast_forward on %s: %w", upd.Ref, err)
-				}
-				if overBudget {
-					budgetExceeded = true
-				} else if !isFastForwardCommits(upd.OldOIDHex, commits) {
+			if isUpdate && upd.OldOIDHex != upd.NewOIDHex {
+				if reader == nil {
 					failed = true
-					msg = fmt.Sprintf("non-fast-forward update to %s is blocked by ruleset %s", upd.Ref, rs.raw.RulesetID)
+					msg = fmt.Sprintf("non_fast_forward check on %s cannot be evaluated: object reader unavailable (fail closed)", upd.Ref)
+				} else {
+					commits, overBudget, err := e.loadNewCommitsPaged(ctx, upd, reader, commitCache)
+					if err != nil {
+						return fmt.Errorf("hooks/ruleset: list commits for non_fast_forward on %s: %w", upd.Ref, err)
+					}
+					if overBudget {
+						budgetExceeded = true
+					} else if !isFastForwardCommits(upd.OldOIDHex, commits) {
+						failed = true
+						msg = fmt.Sprintf("non-fast-forward update to %s is blocked by ruleset %s", upd.Ref, rs.raw.RulesetID)
+					}
 				}
 			}
 		case RulePullRequestApprovals, RuleCodeOwnersReview, RuleRequiredStatusChecks, RuleMergeQueue:
@@ -323,10 +359,14 @@ func (e *Evaluator) evaluateRefRuleset(
 				}
 			}
 		case RuleRequiredSignatures:
-			if !isDelete && reader != nil {
-				if rs.raw.TargetCategory == CategoryTag {
+			if !isDelete {
+				switch {
+				case reader == nil:
+					failed = true
+					msg = fmt.Sprintf("required_signatures check on %s cannot be evaluated: object reader unavailable (fail closed)", upd.Ref)
+				case rs.raw.TargetCategory == CategoryTag:
 					failed, budgetExceeded, msg = e.evaluateTagSignature(ctx, upd.NewOIDHex, reader)
-				} else {
+				default:
 					commits, overBudget, err := e.loadNewCommitsPaged(ctx, upd, reader, commitCache)
 					if err != nil {
 						return fmt.Errorf("hooks/ruleset: list commits for %s on %s: %w", cr.raw.Type, upd.Ref, err)
@@ -341,15 +381,20 @@ func (e *Evaluator) evaluateRefRuleset(
 		case RuleRequiredLinearHistory, RuleRequiredSignoff,
 			RuleCommitMessagePattern, RuleCommitAuthorEmailPattern,
 			RuleCommitterEmailPattern:
-			if !isDelete && reader != nil {
-				commits, overBudget, err := e.loadNewCommitsPaged(ctx, upd, reader, commitCache)
-				if err != nil {
-					return fmt.Errorf("hooks/ruleset: list commits for %s on %s: %w", cr.raw.Type, upd.Ref, err)
-				}
-				if overBudget {
-					budgetExceeded = true
+			if !isDelete {
+				if reader == nil {
+					failed = true
+					msg = fmt.Sprintf("%s check on %s cannot be evaluated: object reader unavailable (fail closed)", cr.raw.Type, upd.Ref)
 				} else {
-					failed, msg = evaluateCommitMetadataRule(cr, commits)
+					commits, overBudget, err := e.loadNewCommitsPaged(ctx, upd, reader, commitCache)
+					if err != nil {
+						return fmt.Errorf("hooks/ruleset: list commits for %s on %s: %w", cr.raw.Type, upd.Ref, err)
+					}
+					if overBudget {
+						budgetExceeded = true
+					} else {
+						failed, msg = evaluateCommitMetadataRule(cr, commits)
+					}
 				}
 			}
 		}
