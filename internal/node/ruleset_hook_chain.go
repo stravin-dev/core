@@ -139,25 +139,125 @@ func (c *CompositeHookEvaluator) EvaluatePush(ctx context.Context, pushCtx wasm.
 		return wasm.PipelineResult{Allowed: true}, nil
 	}
 
+	var nativePipe wasm.PipelineResult
+	nativePipe.Allowed = true
+
 	if c.native != nil {
 		req := buildRulesetEvalRequest(ctx, pushCtx, c.defaultBranch)
 		evalRes, err := c.native.Evaluate(ctx, req, reader)
 		if err != nil {
 			return wasm.PipelineResult{Allowed: false}, err
 		}
+		nativePipe = pipelineResultFromRuleset(evalRes)
 		if !evalRes.Allowed {
-			return wasm.PipelineResult{
-				Allowed:    false,
-				RejectedBy: evalRes.RejectedBy,
-				Message:    evalRes.Message,
-			}, nil
+			return nativePipe, nil
 		}
 	}
 
 	if c.wasmEngine != nil {
-		return c.wasmEngine.EvaluatePush(ctx, pushCtx, reader)
+		wasmRes, err := c.wasmEngine.EvaluatePush(ctx, pushCtx, reader)
+		if err != nil {
+			return wasm.PipelineResult{Allowed: false}, err
+		}
+		wasmRes.RulesetEvaluated = wasmRes.RulesetEvaluated || nativePipe.RulesetEvaluated
+		wasmRes.ProtectedRef = wasmRes.ProtectedRef || nativePipe.ProtectedRef
+		wasmRes.BundleSHA256s = append(nativePipe.BundleSHA256s, wasmRes.BundleSHA256s...)
+		wasmRes.RuleOutcomes = append(nativePipe.RuleOutcomes, wasmRes.RuleOutcomes...)
+		wasmRes.DeferredRuleIDs = append(nativePipe.DeferredRuleIDs, wasmRes.DeferredRuleIDs...)
+		return wasmRes, nil
 	}
-	return wasm.PipelineResult{Allowed: true}, nil
+	return nativePipe, nil
+}
+
+func pipelineResultFromRuleset(evalRes ruleset.EvalResult) wasm.PipelineResult {
+	outcomes := make([]wasm.RuleOutcomeSummary, 0, len(evalRes.RuleOutcomes)+len(evalRes.ShadowOutcomes))
+	for _, o := range evalRes.RuleOutcomes {
+		outcomes = append(outcomes, toRuleOutcomeSummary(o))
+	}
+	for _, o := range evalRes.ShadowOutcomes {
+		outcomes = append(outcomes, toRuleOutcomeSummary(o))
+	}
+	evaluated := len(evalRes.BundleSHA256s) > 0 || len(outcomes) > 0 || len(evalRes.DeferredRuleIDs) > 0 || evalRes.ProtectedRef
+	return wasm.PipelineResult{
+		Allowed:          evalRes.Allowed,
+		RejectedBy:       evalRes.RejectedBy,
+		Message:          evalRes.Message,
+		RulesetEvaluated: evaluated,
+		ProtectedRef:     evalRes.ProtectedRef,
+		BundleSHA256s:    append([]string(nil), evalRes.BundleSHA256s...),
+		RuleOutcomes:     outcomes,
+		DeferredRuleIDs:  append([]string(nil), evalRes.DeferredRuleIDs...),
+	}
+}
+
+func toRuleOutcomeSummary(o ruleset.RuleOutcome) wasm.RuleOutcomeSummary {
+	return wasm.RuleOutcomeSummary{
+		ScopeType:       o.ScopeType,
+		ScopeID:         o.ScopeID,
+		RulesetID:       o.RulesetID,
+		PolicyVersion:   o.PolicyVersion,
+		Enforcement:     o.Enforcement,
+		RuleID:          o.RuleID,
+		RuleType:        string(o.RuleType),
+		Ref:             o.Ref,
+		Result:          string(o.Result),
+		Message:         o.Message,
+		BypassActorID:   o.BypassActorID,
+		BypassActorType: o.BypassActorType,
+		BypassMode:      o.BypassMode,
+		BypassReason:    o.BypassReason,
+	}
+}
+
+// PolicyCacheProtectedRefChecker implements ProtectedRefChecker backed by
+// stravin-node's in-RAM PolicyCache across the repository's ancestor org chain.
+type PolicyCacheProtectedRefChecker struct {
+	cache *ruleset.PolicyCache
+}
+
+var _ ProtectedRefChecker = (*PolicyCacheProtectedRefChecker)(nil)
+
+// NewPolicyCacheProtectedRefChecker wraps cache as a ProtectedRefChecker.
+func NewPolicyCacheProtectedRefChecker(cache *ruleset.PolicyCache) *PolicyCacheProtectedRefChecker {
+	if cache == nil {
+		return nil
+	}
+	return &PolicyCacheProtectedRefChecker{cache: cache}
+}
+
+// IsProtectedRef reports whether refName in repo is covered by an active PR-protection
+// ruleset in any ancestor org or repo scope. Fails closed on policy load error.
+func (p *PolicyCacheProtectedRefChecker) IsProtectedRef(ctx context.Context, repo tenant.RepoKey, meta ddb.RepoMeta, refName string) (bool, error) {
+	if p == nil || p.cache == nil {
+		return false, nil
+	}
+	defaultBranch := meta.DefaultBranch
+	if defaultBranch == "" {
+		defaultBranch = "refs/heads/main"
+	}
+	scopes := make([]ruleset.ScopeKey, 0, len(meta.AncestorOrgIDs)+1)
+	for _, orgID := range meta.AncestorOrgIDs {
+		scopes = append(scopes, ruleset.ScopeKey{
+			TenantID:  string(repo.TenantID),
+			ScopeType: ruleset.ScopeTypeOrg,
+			ScopeID:   orgID,
+		})
+	}
+	scopes = append(scopes, ruleset.ScopeKey{
+		TenantID:  string(repo.TenantID),
+		ScopeType: ruleset.ScopeTypeRepo,
+		ScopeID:   string(repo.RepoID),
+	})
+	for _, sc := range scopes {
+		cp, err := p.cache.GetScopePolicy(ctx, sc)
+		if err != nil {
+			return false, err
+		}
+		if cp.HasActivePRRuleForRef(string(repo.RepoID), refName, defaultBranch) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func buildRulesetEvalRequest(ctx context.Context, pushCtx wasm.PushContext, lookup DefaultBranchLookup) ruleset.EvalRequest {

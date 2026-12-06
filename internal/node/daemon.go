@@ -20,16 +20,21 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"google.golang.org/grpc"
 
+	"stravin.dev/core/internal/admin"
 	"stravin.dev/core/internal/cache"
 	"stravin.dev/core/internal/crypto"
 	"stravin.dev/core/internal/gitexec"
 	"stravin.dev/core/internal/health"
+	"stravin.dev/core/internal/hooks/ruleset"
 	"stravin.dev/core/internal/hooks/wasm"
+	"stravin.dev/core/internal/jwks"
 	"stravin.dev/core/internal/lease"
+	"stravin.dev/core/internal/relay"
 	"stravin.dev/core/internal/rpc"
 	"stravin.dev/core/internal/storage/ddb"
 	"stravin.dev/core/internal/storage/s3"
 	"stravin.dev/core/internal/telemetry"
+	"stravin.dev/core/internal/tenant"
 )
 
 const (
@@ -69,6 +74,13 @@ type DaemonConfig struct {
 	GRPCTransport            rpc.TransportConfig
 	GitExec                  gitexec.Config
 	WriteHandler             WriteHandler
+	AdminToken               string
+	PolicyJWKSURL            string
+	PolicyVerifier           *ruleset.EnvelopeVerifier
+	GateJWKSURL              string
+	AuthJWKSURL              string
+	NATSURL                  string
+	DirectVerdictPublisher   DirectVerdictPublisher
 	OnReady                  func(grpcAddr, healthAddr string)
 }
 
@@ -147,6 +159,11 @@ func LoadDaemonConfigFromEnv() DaemonConfig {
 		TelemetryShutdownTimeout: telemetry.ShutdownTimeoutFromEnv(),
 		GRPCTransport:            rpc.LoadTransportConfigFromEnv(),
 		GitExec:                  gitexec.LoadConfigFromEnv(defaultGitExecTimeout, nil),
+		AdminToken:               strings.TrimSpace(os.Getenv("STRAVIN_ADMIN_TOKEN")),
+		PolicyJWKSURL:            strings.TrimSpace(os.Getenv("STRAVIN_POLICY_JWKS_URL")),
+		GateJWKSURL:              strings.TrimSpace(os.Getenv("STRAVIN_GATE_JWKS_URL")),
+		AuthJWKSURL:              strings.TrimSpace(os.Getenv("STRAVIN_AUTH_JWKS_URL")),
+		NATSURL:                  strings.TrimSpace(os.Getenv("STRAVIN_NATS_URL")),
 	}
 }
 
@@ -273,28 +290,157 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 	}
 	defer materializer.Close()
 
+	contentPool := wasm.NewContentPool(wasm.ContentPoolConfig{})
 	hookEngine := wasm.NewEngine(
 		NewS3WasmLoader(s3Store),
 		NewDDBHookConfigStore(ddbRepo),
-		wasm.EngineConfig{Logger: logger},
+		wasm.EngineConfig{
+			ContentPool: contentPool,
+			Logger:      logger,
+		},
 	)
 	defer func() {
 		_ = hookEngine.Close(context.Background())
 	}()
 
+	policyVerifier := cfg.PolicyVerifier
+	if policyVerifier == nil && cfg.PolicyJWKSURL != "" {
+		policyKeys, jwksErr := jwks.NewJWKSKeySet(ctx, jwks.JWKSKeySetConfig{
+			URL:    cfg.PolicyJWKSURL,
+			Logger: logger,
+		})
+		if jwksErr != nil {
+			return fmt.Errorf("node: init policy jwks: %w", jwksErr)
+		}
+		defer policyKeys.Close()
+		policyVerifier, err = ruleset.NewEnvelopeVerifier(policyKeys, nil)
+		if err != nil {
+			return fmt.Errorf("node: init policy envelope verifier: %w", err)
+		}
+	}
+
+	var (
+		rulesetEval   *ruleset.Evaluator
+		protectedRefs ProtectedRefChecker
+	)
+	if policyVerifier != nil {
+		policyCache, cacheErr := ruleset.NewPolicyCache(ruleset.PolicyCacheConfig{
+			Pointers:  NewDDBRulesetPointerAdapter(ddbRepo),
+			Documents: NewS3RulesetDocumentAdapter(s3Store),
+			Verifier:  policyVerifier,
+			Logger:    logger,
+		})
+		if cacheErr != nil {
+			return fmt.Errorf("node: init ruleset policy cache: %w", cacheErr)
+		}
+		policyCache.Start(ctx)
+		defer policyCache.Close()
+
+		rulesetEval, err = ruleset.NewEvaluator(ruleset.EvaluatorConfig{
+			Cache:       policyCache,
+			ContentPool: contentPool,
+			Logger:      logger,
+		})
+		if err != nil {
+			return fmt.Errorf("node: init native ruleset evaluator: %w", err)
+		}
+		protectedRefs = NewPolicyCacheProtectedRefChecker(policyCache)
+	}
+
+	defaultBranchLookup := func(lookupCtx context.Context, rk tenant.RepoKey) string {
+		meta, metaErr := ddbRepo.GetMeta(lookupCtx, rk)
+		if metaErr != nil || meta.DefaultBranch == "" {
+			return ""
+		}
+		return meta.DefaultBranch
+	}
+	compositeHooks := NewCompositeHookEvaluator(rulesetEval, hookEngine, defaultBranchLookup)
+
+	var mergeTokenVerifier MergeTokenVerifier
+	if cfg.GateJWKSURL != "" {
+		gateKeys, jwksErr := jwks.NewJWKSKeySet(ctx, jwks.JWKSKeySetConfig{
+			URL:    cfg.GateJWKSURL,
+			Logger: logger,
+		})
+		if jwksErr != nil {
+			return fmt.Errorf("node: init gate jwks: %w", jwksErr)
+		}
+		defer gateKeys.Close()
+		mergeTokenVerifier, err = NewJWKSGateMergeTokenVerifier(JWKSGateMergeTokenVerifierConfig{
+			KeyProvider: gateKeys,
+		})
+		if err != nil {
+			return fmt.Errorf("node: init merge token verifier: %w", err)
+		}
+	}
+
+	var scopedTokenVerifier PrincipalClaimsVerifier
+	if cfg.AuthJWKSURL != "" {
+		authKeys, jwksErr := jwks.NewJWKSKeySet(ctx, jwks.JWKSKeySetConfig{
+			URL:    cfg.AuthJWKSURL,
+			Logger: logger,
+		})
+		if jwksErr != nil {
+			return fmt.Errorf("node: init auth jwks: %w", jwksErr)
+		}
+		defer authKeys.Close()
+		scopedTokenVerifier, err = NewJWKSPrincipalClaimsVerifier(JWKSPrincipalClaimsVerifierConfig{
+			KeyProvider: authKeys,
+		})
+		if err != nil {
+			return fmt.Errorf("node: init principal claims verifier: %w", err)
+		}
+	}
+
+	directPub := cfg.DirectVerdictPublisher
+	if directPub == nil && cfg.NATSURL != "" {
+		jsPub, pubErr := relay.NewJetStreamPublisher(relay.JetStreamConfig{
+			URL:        cfg.NATSURL,
+			ClientName: "stravin-node-verdict-fallback",
+		})
+		if pubErr != nil {
+			logger.Warn("node: direct NATS fallback publisher unavailable; continuing with DDB HV# outbox only", "error", pubErr)
+		} else {
+			defer func() { _ = jsPub.Close() }()
+			directPub = NewRelayDirectVerdictPublisher(jsPub)
+		}
+	}
+	verdictOutbox := NewVerdictOutbox(VerdictOutboxConfig{
+		Store:     ddbRepo,
+		DirectPub: directPub,
+		Metrics:   metrics,
+		Logger:    logger,
+	})
+	defer verdictOutbox.Flush(context.Background())
+
+	var adminOpts []admin.ServiceOption
+	if policyVerifier != nil {
+		adminOpts = append(adminOpts, admin.WithPolicyVerifier(policyVerifier))
+	}
+	adminSvc, err := admin.NewService(ddbRepo, s3Store, nil, adminOpts...)
+	if err != nil {
+		return fmt.Errorf("node: init admin service: %w", err)
+	}
+	adminGRPC, err := admin.NewGRPCServer(adminSvc)
+	if err != nil {
+		return fmt.Errorf("node: init admin grpc server: %w", err)
+	}
+
 	writeHandler := cfg.WriteHandler
 	if writeHandler == nil {
 		writeHandler, err = NewReceivePackHandler(ReceivePackConfig{
-			Materializer:   materializer,
-			Cache:          nvmeCache,
-			Packs:          s3Store,
-			Committer:      ddbRepo,
-			LeaseRefresher: refresher,
-			HookEngine:     hookEngine,
-			Region:         cfg.Region,
-			Telemetry:      tp,
-			Metrics:        metrics,
-			Logger:         logger,
+			Materializer:            materializer,
+			Cache:                   nvmeCache,
+			Packs:                   s3Store,
+			Committer:               ddbRepo,
+			LeaseRefresher:          refresher,
+			HookEngine:              compositeHooks,
+			VerdictOutbox:           verdictOutbox,
+			PrincipalClaimsVerifier: scopedTokenVerifier,
+			Region:                  cfg.Region,
+			Telemetry:               tp,
+			Metrics:                 metrics,
+			Logger:                  logger,
 		})
 		if err != nil {
 			return fmt.Errorf("node: init receive-pack handler: %w", err)
@@ -319,32 +465,40 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 	}
 
 	gitDataSrv, err := NewGitDataServer(GitDataServerConfig{
-		Materializer:   materializer,
-		GitDataExec:    gitExec,
-		Cache:          nvmeCache,
-		Packs:          s3Store,
-		Committer:      ddbRepo,
-		MetaUpdater:    ddbRepo,
-		LeaseRefresher: refresher,
-		HookEngine:     hookEngine,
-		Telemetry:      tp,
-		Metrics:        metrics,
-		Logger:         logger,
-		Region:         string(cfg.Region),
+		Materializer:        materializer,
+		GitDataExec:         gitExec,
+		Cache:               nvmeCache,
+		Packs:               s3Store,
+		Committer:           ddbRepo,
+		MetaUpdater:         ddbRepo,
+		LeaseRefresher:      refresher,
+		HookEngine:          compositeHooks,
+		VerdictOutbox:       verdictOutbox,
+		ScopedTokenVerifier: scopedTokenVerifier,
+		MergeTokenVerifier:  mergeTokenVerifier,
+		ProtectedRefs:       protectedRefs,
+		Telemetry:           tp,
+		Metrics:             metrics,
+		Logger:              logger,
+		Region:              string(cfg.Region),
 	})
 	if err != nil {
 		return fmt.Errorf("node: init gitdata server: %w", err)
 	}
 
 	gateOpsSrv, err := NewGateOpsServer(GateOpsServerConfig{
-		Materializer:   materializer,
-		Committer:      ddbRepo,
-		LeaseRefresher: refresher,
-		HookEngine:     hookEngine,
-		Telemetry:      tp,
-		Metrics:        metrics,
-		Logger:         logger,
-		Region:         string(cfg.Region),
+		Materializer:        materializer,
+		Committer:           ddbRepo,
+		LeaseRefresher:      refresher,
+		HookEngine:          compositeHooks,
+		VerdictOutbox:       verdictOutbox,
+		MergeTokenVerifier:  mergeTokenVerifier,
+		ProtectedRefs:       protectedRefs,
+		ScopedTokenVerifier: scopedTokenVerifier,
+		Telemetry:           tp,
+		Metrics:             metrics,
+		Logger:              logger,
+		Region:              string(cfg.Region),
 	})
 	if err != nil {
 		return fmt.Errorf("node: init gateops server: %w", err)
@@ -364,6 +518,7 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 	rpc.RegisterGitWireServer(grpcSrv, nodeSrv)
 	rpc.RegisterGitDataServer(grpcSrv, gitDataSrv)
 	rpc.RegisterGateOpsServer(grpcSrv, gateOpsSrv)
+	rpc.RegisterAdminServer(grpcSrv, adminGRPC, cfg.AdminToken)
 
 	probes := cfg.Probes
 	if probes == nil {

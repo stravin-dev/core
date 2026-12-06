@@ -2,6 +2,7 @@ package ddb
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -30,17 +31,19 @@ type RefState struct {
 
 // RefHistory represents an immutable push outbox record in RH#{s}.
 type RefHistory struct {
-	Repo         tenant.RepoKey
-	RefName      string
-	ULID         string
-	OID          string
-	PrevOID      string
-	PackID       string
-	TTL          int64
-	TraceParent  string
-	UpdatedAt    time.Time
-	Epoch        lease.Epoch
-	OriginRegion lease.Region
+	Repo           tenant.RepoKey
+	RefName        string
+	ULID           string
+	OID            string
+	PrevOID        string
+	PackID         string
+	TTL            int64
+	TraceParent    string
+	DecisionID     string
+	VerdictSummary string
+	UpdatedAt      time.Time
+	Epoch          lease.Epoch
+	OriginRegion   lease.Region
 }
 
 // RefUpdate describes a single reference compare-and-swap transition.
@@ -89,6 +92,7 @@ type CommitPushInput struct {
 	Updates        []RefUpdate
 	Pack           *PackUpload
 	MergeTokenJTI  *MergeTokenJTI
+	Verdict        *HookVerdictRecord
 }
 
 // CommitPushResult returns metadata generated during an atomic push commit.
@@ -115,14 +119,35 @@ func BuildPushTransaction(in CommitPushInput, ulid string, now time.Time, tableN
 		packID = in.Pack.PackID
 	}
 
+	var (
+		normalizedVerdict *HookVerdictRecord
+		verdictJSON       string
+		spillVerdict      bool
+	)
+	if in.Verdict != nil {
+		rec, err := NormalizeHookVerdict(in.Repo, *in.Verdict, ulid, VerdictDecisionAllow, in.DecisionID, nowUTC)
+		if err != nil {
+			return nil, nil, err
+		}
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			return nil, nil, fmt.Errorf("ddb: marshal verdict_summary: %w", err)
+		}
+		normalizedVerdict = &rec
+		verdictJSON = string(raw)
+	}
+
 	extraItems := 2
 	if in.MergeTokenJTI != nil {
+		extraItems++
+	}
+	if normalizedVerdict != nil {
 		extraItems++
 	}
 	items := make([]types.TransactWriteItem, 0, len(in.Updates)*2+extraItems)
 	refIndex := make(map[int]string, len(in.Updates)+1)
 
-	for _, u := range in.Updates {
+	for idx, u := range in.Updates {
 		rsKey, err := RefStateKey(in.Repo, u.RefName, in.RefShards)
 		if err != nil {
 			return nil, nil, err
@@ -214,10 +239,32 @@ func BuildPushTransaction(in CommitPushInput, ulid string, now time.Time, tableN
 		if in.DecisionID != "" {
 			rhItem["decision_id"] = attrS(in.DecisionID)
 		}
+		// ADR-0007 §4.4: embed verdict_summary on one RH#s item (idx == 0) while the
+		// full item stays < 1 KB (0 extra WCU); spill larger verdicts to a sharded HV# item.
+		if idx == 0 && normalizedVerdict != nil {
+			rhItem["verdict_summary"] = attrS(verdictJSON)
+			if EstimateItemBytes(rhItem) >= MaxEmbeddedRefHistoryBytes {
+				delete(rhItem, "verdict_summary")
+				spillVerdict = true
+			}
+		}
 		items = append(items, types.TransactWriteItem{
 			Put: &types.Put{
 				TableName: aws.String(tableName),
 				Item:      rhItem,
+			},
+		})
+	}
+
+	if spillVerdict && normalizedVerdict != nil {
+		hvItem, err := MarshalHookVerdictItem(in.Repo, *normalizedVerdict, in.RefShards, in.TraceParent, nowUTC)
+		if err != nil {
+			return nil, nil, err
+		}
+		items = append(items, types.TransactWriteItem{
+			Put: &types.Put{
+				TableName: aws.String(tableName),
+				Item:      hvItem,
 			},
 		})
 	}
@@ -666,16 +713,18 @@ func unmarshalRefHistory(repo tenant.RepoKey, item map[string]types.AttributeVal
 		}
 	}
 	return RefHistory{
-		Repo:         repo,
-		RefName:      refName,
-		ULID:         ulid,
-		OID:          getString(item, "oid"),
-		PrevOID:      getString(item, "prev_oid"),
-		PackID:       getString(item, "pack_id"),
-		TTL:          ttl,
-		TraceParent:  getString(item, "traceparent"),
-		UpdatedAt:    updatedAt,
-		Epoch:        lease.Epoch(epoch),
-		OriginRegion: lease.Region(getString(item, "origin_region")),
+		Repo:           repo,
+		RefName:        refName,
+		ULID:           ulid,
+		OID:            getString(item, "oid"),
+		PrevOID:        getString(item, "prev_oid"),
+		PackID:         getString(item, "pack_id"),
+		TTL:            ttl,
+		TraceParent:    getString(item, "traceparent"),
+		DecisionID:     getString(item, "decision_id"),
+		VerdictSummary: getString(item, "verdict_summary"),
+		UpdatedAt:      updatedAt,
+		Epoch:          lease.Epoch(epoch),
+		OriginRegion:   lease.Region(getString(item, "origin_region")),
 	}, nil
 }

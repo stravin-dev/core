@@ -6,6 +6,7 @@
 package relay
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -29,6 +30,7 @@ const (
 	EventKindRefUpdated  EventKind = "ref.updated"
 	EventKindRepoCreated EventKind = "repo.created"
 	EventKindRepoDeleted EventKind = "repo.deleted"
+	EventKindHookVerdict EventKind = "hook.verdict"
 )
 
 // OutboxEvent is a normalized domain event decoded from a DynamoDB Streams record.
@@ -47,6 +49,10 @@ type OutboxEvent struct {
 	PackID       string
 	Epoch        uint64
 	OriginRegion string
+	DecisionID   string
+
+	// Hook-verdict payload (embedded RH#s verdict_summary or sharded HV# item).
+	Verdict *ddb.HookVerdictRecord
 
 	// Repository lifecycle fields (META items).
 	HomeRegion     string
@@ -58,41 +64,67 @@ type OutboxEvent struct {
 	ObjectFormat   string
 }
 
-// ParseStreamRecord decodes a DynamoDB Streams record into an OutboxEvent for
-// ref.updated (RH# INSERT), repo.created (META INSERT), or repo.deleted
-// (META REMOVE or META tombstone MODIFY). Non-matching records return (zero, false, nil).
+// ParseStreamRecord decodes a DynamoDB Streams record into its primary OutboxEvent.
+// Use ParseStreamRecords to also receive embedded hook.verdict events attached to RH#s items.
 func ParseStreamRecord(rec streamtypes.Record) (OutboxEvent, bool, error) {
+	events, err := ParseStreamRecords(rec)
+	if err != nil || len(events) == 0 {
+		return OutboxEvent{}, false, err
+	}
+	return events[0], true, nil
+}
+
+// ParseStreamRecords decodes a DynamoDB Streams record into zero, one, or two
+// OutboxEvents: ref.updated (RH# INSERT, plus optional embedded hook.verdict
+// from verdict_summary), hook.verdict (HV# INSERT), repo.created (META INSERT),
+// or repo.deleted (META REMOVE or META tombstone MODIFY).
+func ParseStreamRecords(rec streamtypes.Record) ([]OutboxEvent, error) {
 	if rec.Dynamodb == nil {
-		return OutboxEvent{}, false, nil
+		return nil, nil
 	}
 
 	switch rec.EventName {
 	case streamtypes.OperationTypeInsert:
 		if len(rec.Dynamodb.NewImage) == 0 {
-			return OutboxEvent{}, false, nil
+			return nil, nil
 		}
 		pk := streamAttrString(rec.Dynamodb.NewImage, ddb.AttrPK)
 		sk := streamAttrString(rec.Dynamodb.NewImage, ddb.AttrSK)
 		if strings.Contains(pk, "#RH#") && strings.HasPrefix(sk, "REF#") {
-			return parseRefHistoryInsert(rec, pk, sk)
+			return parseRefHistoryInsertRecords(rec, pk, sk)
+		}
+		if strings.Contains(pk, "#HV#") && strings.HasPrefix(sk, "HV#") {
+			ev, err := parseHookVerdictInsert(rec, pk, sk)
+			if err != nil {
+				return nil, err
+			}
+			return []OutboxEvent{ev}, nil
 		}
 		if sk == "META" && isRepoMetaPK(pk) {
-			return parseRepoMetaEvent(rec, EventKindRepoCreated, rec.Dynamodb.NewImage, pk)
+			ev, ok, err := parseRepoMetaEvent(rec, EventKindRepoCreated, rec.Dynamodb.NewImage, pk)
+			if err != nil || !ok {
+				return nil, err
+			}
+			return []OutboxEvent{ev}, nil
 		}
-		return OutboxEvent{}, false, nil
+		return nil, nil
 
 	case streamtypes.OperationTypeRemove:
 		img := rec.Dynamodb.OldImage
 		pk := firstNonEmpty(streamAttrString(img, ddb.AttrPK), streamAttrString(rec.Dynamodb.Keys, ddb.AttrPK))
 		sk := firstNonEmpty(streamAttrString(img, ddb.AttrSK), streamAttrString(rec.Dynamodb.Keys, ddb.AttrSK))
 		if sk == "META" && isRepoMetaPK(pk) {
-			return parseRepoMetaEvent(rec, EventKindRepoDeleted, img, pk)
+			ev, ok, err := parseRepoMetaEvent(rec, EventKindRepoDeleted, img, pk)
+			if err != nil || !ok {
+				return nil, err
+			}
+			return []OutboxEvent{ev}, nil
 		}
-		return OutboxEvent{}, false, nil
+		return nil, nil
 
 	case streamtypes.OperationTypeModify:
 		if len(rec.Dynamodb.NewImage) == 0 {
-			return OutboxEvent{}, false, nil
+			return nil, nil
 		}
 		pk := streamAttrString(rec.Dynamodb.NewImage, ddb.AttrPK)
 		sk := streamAttrString(rec.Dynamodb.NewImage, ddb.AttrSK)
@@ -100,14 +132,146 @@ func ParseStreamRecord(rec streamtypes.Record) (OutboxEvent, bool, error) {
 			wasDeleted := streamAttrBool(rec.Dynamodb.OldImage, "deleted")
 			isDeleted := streamAttrBool(rec.Dynamodb.NewImage, "deleted")
 			if isDeleted && !wasDeleted {
-				return parseRepoMetaEvent(rec, EventKindRepoDeleted, rec.Dynamodb.NewImage, pk)
+				ev, ok, err := parseRepoMetaEvent(rec, EventKindRepoDeleted, rec.Dynamodb.NewImage, pk)
+				if err != nil || !ok {
+					return nil, err
+				}
+				return []OutboxEvent{ev}, nil
 			}
 		}
-		return OutboxEvent{}, false, nil
+		return nil, nil
 
 	default:
-		return OutboxEvent{}, false, nil
+		return nil, nil
 	}
+}
+
+func parseRefHistoryInsertRecords(rec streamtypes.Record, pk, sk string) ([]OutboxEvent, error) {
+	ev, ok, err := parseRefHistoryInsert(rec, pk, sk)
+	if err != nil || !ok {
+		return nil, err
+	}
+	events := []OutboxEvent{ev}
+	if rawSummary := streamAttrString(rec.Dynamodb.NewImage, "verdict_summary"); rawSummary != "" {
+		verdictEv, err := parseEmbeddedVerdictSummary(ev, rawSummary)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, verdictEv)
+	}
+	return events, nil
+}
+
+func parseEmbeddedVerdictSummary(refEv OutboxEvent, rawSummary string) (OutboxEvent, error) {
+	var verdict ddb.HookVerdictRecord
+	if err := json.Unmarshal([]byte(rawSummary), &verdict); err != nil {
+		return OutboxEvent{}, fmt.Errorf("%w: invalid verdict_summary json: %w", ErrMalformedRecord, err)
+	}
+	if verdict.TenantID == "" {
+		verdict.TenantID = string(refEv.Repo.TenantID)
+	}
+	if verdict.RepoID == "" {
+		verdict.RepoID = string(refEv.Repo.RepoID)
+	}
+	if verdict.TenantID != string(refEv.Repo.TenantID) || verdict.RepoID != string(refEv.Repo.RepoID) {
+		return OutboxEvent{}, fmt.Errorf("%w: verdict_summary tenant/repo mismatch", ErrMalformedRecord)
+	}
+	if strings.TrimSpace(verdict.VerdictID) == "" {
+		verdict.VerdictID = refEv.ULID
+	}
+	if strings.TrimSpace(verdict.VerdictID) == "" {
+		return OutboxEvent{}, fmt.Errorf("%w: verdict_summary missing verdict_id", ErrMalformedRecord)
+	}
+	if verdict.DecisionID == "" && refEv.DecisionID != "" {
+		verdict.DecisionID = refEv.DecisionID
+	}
+	occurredAt := verdict.OccurredAt
+	if occurredAt.IsZero() {
+		occurredAt = refEv.OccurredAt
+	}
+	return OutboxEvent{
+		Kind:           EventKindHookVerdict,
+		SequenceNumber: refEv.SequenceNumber,
+		Repo:           refEv.Repo,
+		ULID:           verdict.VerdictID,
+		TraceParent:    refEv.TraceParent,
+		OccurredAt:     occurredAt,
+		DecisionID:     verdict.DecisionID,
+		Verdict:        &verdict,
+	}, nil
+}
+
+func parseHookVerdictInsert(rec streamtypes.Record, pk, sk string) (OutboxEvent, error) {
+	img := rec.Dynamodb.NewImage
+
+	tenantID := streamAttrString(img, "tenant_id")
+	repoID := streamAttrString(img, "repo_id")
+	if tenantID == "" || repoID == "" {
+		parsedTenant, parsedRepo, err := parseRepoFromShardedPK(pk, "#HV#")
+		if err != nil {
+			return OutboxEvent{}, err
+		}
+		if tenantID == "" {
+			tenantID = parsedTenant
+		}
+		if repoID == "" {
+			repoID = parsedRepo
+		}
+	}
+
+	repoKey := tenant.RepoKey{
+		TenantID: tenant.TenantID(tenantID),
+		RepoID:   tenant.RepoID(repoID),
+	}
+	if err := repoKey.Validate(); err != nil {
+		return OutboxEvent{}, fmt.Errorf("%w: %w", ErrMalformedRecord, err)
+	}
+
+	rawJSON := streamAttrString(img, "verdict_json")
+	if rawJSON == "" {
+		return OutboxEvent{}, fmt.Errorf("%w: HV# item missing verdict_json", ErrMalformedRecord)
+	}
+	var verdict ddb.HookVerdictRecord
+	if err := json.Unmarshal([]byte(rawJSON), &verdict); err != nil {
+		return OutboxEvent{}, fmt.Errorf("%w: invalid HV# verdict_json: %w", ErrMalformedRecord, err)
+	}
+	if verdict.TenantID == "" {
+		verdict.TenantID = tenantID
+	}
+	if verdict.RepoID == "" {
+		verdict.RepoID = repoID
+	}
+	if verdict.TenantID != tenantID || verdict.RepoID != repoID {
+		return OutboxEvent{}, fmt.Errorf("%w: HV# verdict_json tenant/repo mismatch", ErrMalformedRecord)
+	}
+	if strings.TrimSpace(verdict.VerdictID) == "" {
+		verdict.VerdictID = firstNonEmpty(streamAttrString(img, "verdict_id"), strings.TrimPrefix(sk, "HV#"))
+	}
+	if strings.TrimSpace(verdict.VerdictID) == "" {
+		return OutboxEvent{}, fmt.Errorf("%w: HV# item missing verdict_id", ErrMalformedRecord)
+	}
+
+	occurredAt := verdict.OccurredAt
+	if occurredAt.IsZero() {
+		if raw := streamAttrString(img, "updated_at"); raw != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, raw)
+			if err != nil {
+				return OutboxEvent{}, fmt.Errorf("%w: invalid updated_at %q: %w", ErrMalformedRecord, raw, err)
+			}
+			occurredAt = parsed
+		}
+	}
+
+	return OutboxEvent{
+		Kind:           EventKindHookVerdict,
+		SequenceNumber: aws.ToString(rec.Dynamodb.SequenceNumber),
+		Repo:           repoKey,
+		ULID:           verdict.VerdictID,
+		TraceParent:    streamAttrString(img, "traceparent"),
+		OccurredAt:     occurredAt,
+		DecisionID:     firstNonEmpty(verdict.DecisionID, streamAttrString(img, "decision_id")),
+		Verdict:        &verdict,
+	}, nil
 }
 
 func parseRefHistoryInsert(rec streamtypes.Record, pk, sk string) (OutboxEvent, bool, error) {
@@ -186,6 +350,7 @@ func parseRefHistoryInsert(rec streamtypes.Record, pk, sk string) (OutboxEvent, 
 		OccurredAt:     occurredAt,
 		Epoch:          epoch,
 		OriginRegion:   streamAttrString(img, "origin_region"),
+		DecisionID:     streamAttrString(img, "decision_id"),
 	}, true, nil
 }
 
@@ -302,11 +467,15 @@ func parseRepoFromMetaPK(pk string) (string, string, error) {
 }
 
 func parseRepoFromRefHistoryPK(pk string) (string, string, error) {
-	rhIdx := strings.Index(pk, "#RH#")
-	if rhIdx <= 0 {
-		return "", "", fmt.Errorf("%w: missing #RH# segment in PK %q", ErrMalformedRecord, pk)
+	return parseRepoFromShardedPK(pk, "#RH#")
+}
+
+func parseRepoFromShardedPK(pk, segment string) (string, string, error) {
+	idx := strings.Index(pk, segment)
+	if idx <= 0 {
+		return "", "", fmt.Errorf("%w: missing %s segment in PK %q", ErrMalformedRecord, segment, pk)
 	}
-	prefix := pk[:rhIdx]
+	prefix := pk[:idx]
 	if !strings.HasPrefix(prefix, "T#") {
 		return "", "", fmt.Errorf("%w: PK %q does not start with T#", ErrMalformedRecord, pk)
 	}

@@ -306,7 +306,7 @@ func (c *Consumer) pollShard(ctx context.Context, streamARN, shardID string) err
 		if !isCheckpointRecord(rec) {
 			hasNonCheckpoint = true
 		}
-		ev, ok, parseErr := ParseStreamRecord(rec)
+		events, parseErr := ParseStreamRecords(rec)
 		if parseErr != nil {
 			c.metrics.RecordStreamRecord(ctx, "error")
 			c.logger.WarnContext(ctx, "skipping malformed outbox stream record",
@@ -316,16 +316,18 @@ func (c *Consumer) pollShard(ctx context.Context, streamARN, shardID string) err
 			)
 			continue
 		}
-		if !ok {
+		if len(events) == 0 {
 			continue
 		}
-		for _, obs := range c.observers {
-			if err := obs.OnEvent(ctx, ev); err != nil {
-				c.metrics.RecordStreamRecord(ctx, "error")
-				return fmt.Errorf("relay: observer dispatch seq=%s: %w", ev.SequenceNumber, err)
+		for _, ev := range events {
+			for _, obs := range c.observers {
+				if err := obs.OnEvent(ctx, ev); err != nil {
+					c.metrics.RecordStreamRecord(ctx, "error")
+					return fmt.Errorf("relay: observer dispatch seq=%s: %w", ev.SequenceNumber, err)
+				}
 			}
+			c.metrics.RecordStreamRecord(ctx, "ok")
 		}
-		c.metrics.RecordStreamRecord(ctx, "ok")
 	}
 
 	if lastSeq != "" && hasNonCheckpoint {

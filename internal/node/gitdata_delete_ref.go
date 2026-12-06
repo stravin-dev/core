@@ -118,6 +118,7 @@ func (s *GitDataServer) handleDeleteRef(ctx context.Context, repoKey tenant.Repo
 		return nil, status.Errorf(codes.PermissionDenied, "gitdata: %v", gateErr)
 	}
 
+	traceParent := telemetry.TraceparentFromContext(ctx)
 	pushCtx := buildWasmPushContextWithOptions(pushContextOptions{
 		Repo:      repoKey,
 		Meta:      repoMeta,
@@ -126,7 +127,8 @@ func (s *GitDataServer) handleDeleteRef(ctx context.Context, repoKey tenant.Repo
 		Operation: wasm.OperationDeleteRef,
 		Updates:   cmds,
 	})
-	if err := evaluateRefWriteHooks(ctx, s.hookEngine, pushCtx, nil); err != nil {
+	hookRes, err := evaluateRefWriteHooks(ctx, s.hookEngine, s.verdictOutbox, repoKey, repoMeta, traceParent, pushCtx, nil)
+	if err != nil {
 		return nil, err
 	}
 
@@ -136,9 +138,10 @@ func (s *GitDataServer) handleDeleteRef(ctx context.Context, repoKey tenant.Repo
 		ManifestShards: repoMeta.ManifestShards,
 		Epoch:          commitEpoch,
 		OriginRegion:   originRegion,
-		TraceParent:    telemetry.TraceparentFromContext(ctx),
+		TraceParent:    traceParent,
 		ObjectFormat:   objFormat,
 		Updates:        cmds,
+		Verdict:        BuildAcceptedVerdict(pushCtx, hookRes, time.Now().UTC()),
 	}); err != nil {
 		if errors.Is(err, ddb.ErrRefCASConflict) {
 			return nil, status.Errorf(codes.FailedPrecondition, "gitdata: ref CAS conflict while deleting %s", refName)

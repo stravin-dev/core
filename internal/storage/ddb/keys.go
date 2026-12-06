@@ -37,6 +37,13 @@ const (
 	// RefHistoryTTL is the automatic DynamoDB TTL retention window for Ref History outbox items.
 	RefHistoryTTL = 7 * 24 * time.Hour
 
+	// HookVerdictTTL is the automatic DynamoDB TTL retention window for sharded HV# verdict items.
+	HookVerdictTTL = RefHistoryTTL
+
+	// MaxEmbeddedRefHistoryBytes is the strict upper bound (< 1 KB) for embedding
+	// verdict_summary directly on an RH#s item without spilling to a sharded HV# item (ADR-0007 §4.4).
+	MaxEmbeddedRefHistoryBytes = 1024
+
 	// MergeTokenJTITTLGrace is added to a Gate Merge Token's exp timestamp when setting
 	// DynamoDB TTL on single-use JTI# replay-guard items (ADR-0007 §0.2: exp + 60s).
 	MergeTokenJTITTLGrace = 60 * time.Second
@@ -200,6 +207,42 @@ func RefHistoryKey(repo tenant.RepoKey, refName, ulid string, refShards int) (Ke
 		return Key{}, err
 	}
 	return Key{PK: pk, SK: fmt.Sprintf("REF#%s#%s", refName, ulid)}, nil
+}
+
+// HookVerdictShard returns the deterministic FNV-1a 64-bit shard index in [0, shards)
+// for a verdict_id (ADR-0007 §4.4: fnv64a(verdict_id) % S).
+func HookVerdictShard(verdictID string, shards int) (int, error) {
+	if err := validateNonEmpty("verdict_id", verdictID); err != nil {
+		return 0, err
+	}
+	if err := ValidateRefShards(shards); err != nil {
+		return 0, err
+	}
+	return deterministicShard(verdictID, shards), nil
+}
+
+// HookVerdictShardPK returns PK=T#{tenant}#REPO#{repo}#HV#{shard}.
+func HookVerdictShardPK(repo tenant.RepoKey, shard int) (string, error) {
+	if err := repo.Validate(); err != nil {
+		return "", err
+	}
+	if shard < 0 || shard >= MaxRefShards {
+		return "", fmt.Errorf("%w: hook verdict shard=%d", ErrInvalidShardCount, shard)
+	}
+	return fmt.Sprintf("%s#HV#%d", repo.DynamoPrefix(), shard), nil
+}
+
+// HookVerdictKey returns PK=T#{tenant}#REPO#{repo}#HV#{fnv64a(verdict_id) % S}, SK=HV#{verdict_id}.
+func HookVerdictKey(repo tenant.RepoKey, verdictID string, shards int) (Key, error) {
+	shard, err := HookVerdictShard(verdictID, shards)
+	if err != nil {
+		return Key{}, err
+	}
+	pk, err := HookVerdictShardPK(repo, shard)
+	if err != nil {
+		return Key{}, err
+	}
+	return Key{PK: pk, SK: "HV#" + verdictID}, nil
 }
 
 // ManifestShardPK returns PK=T#{tenant}#REPO#{repo}#MS#{shard}.

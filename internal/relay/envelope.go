@@ -22,6 +22,7 @@ const (
 	EventTypeRefUpdated  = "core.ref.updated"
 	EventTypeRepoCreated = "core.repo.created"
 	EventTypeRepoDeleted = "core.repo.deleted"
+	EventTypeHookVerdict = "core.hook.verdict"
 )
 
 // Envelope is the Standard Async Event Envelope published to NATS JetStream
@@ -47,6 +48,7 @@ type RefUpdatedData struct {
 	ULID         string `json:"ulid,omitempty"`
 	Epoch        uint64 `json:"epoch,omitempty"`
 	OriginRegion string `json:"origin_region,omitempty"`
+	DecisionID   string `json:"decision_id,omitempty"`
 }
 
 // RepoCreatedData is the payload for core.repo.created envelopes.
@@ -109,7 +111,17 @@ func BuildEnvelope(ev OutboxEvent, traceparent string, now time.Time) (string, E
 			ULID:         ev.ULID,
 			Epoch:        ev.Epoch,
 			OriginRegion: ev.OriginRegion,
+			DecisionID:   ev.DecisionID,
 		}
+
+	case EventKindHookVerdict:
+		if ev.Verdict == nil || ev.Verdict.VerdictID == "" {
+			return "", Envelope{}, errors.New("relay: hook.verdict missing verdict payload or verdict_id")
+		}
+		subject = fmt.Sprintf("stravin.core.%s.%s.hook.verdict", tenantID, repoID)
+		eventType = EventTypeHookVerdict
+		idemKey = ev.Verdict.VerdictID
+		data = ev.Verdict
 
 	case EventKindRepoCreated:
 		subject = fmt.Sprintf("stravin.core.%s.%s.repo.created", tenantID, repoID)

@@ -95,22 +95,37 @@ func buildWasmPushContextWithOptions(opts pushContextOptions) wasm.PushContext {
 }
 
 // evaluateRefWriteHooks runs the synchronous hook chain for gRPC ref-write paths
-// (MergeRefs, DeleteRef, CreateCommitAndUpdateRef, AtomicRefCAS) and fails closed
-// on any evaluation error or REJECT verdict.
-func evaluateRefWriteHooks(ctx context.Context, engine HookEvaluator, pushCtx wasm.PushContext, reader wasm.ObjectReader) error {
+// (MergeRefs, DeleteRef, CreateCommitAndUpdateRef, AtomicRefCAS), records any
+// rejection to the verdict outbox, and fails closed on any evaluation error or REJECT verdict.
+func evaluateRefWriteHooks(
+	ctx context.Context,
+	engine HookEvaluator,
+	outbox *VerdictOutbox,
+	repo tenant.RepoKey,
+	meta ddb.RepoMeta,
+	traceParent string,
+	pushCtx wasm.PushContext,
+	reader wasm.ObjectReader,
+) (wasm.PipelineResult, error) {
 	if engine == nil || len(pushCtx.Updates) == 0 {
-		return nil
+		return wasm.PipelineResult{Allowed: true}, nil
 	}
 	res, err := engine.EvaluatePush(ctx, pushCtx, reader)
 	if err != nil {
-		return status.Errorf(codes.FailedPrecondition, "hook error: %v", err)
+		if outbox != nil {
+			outbox.RecordRejection(ctx, repo, meta.RefShards, traceParent, pushCtx, res, fmt.Sprintf("hook error: %v", err))
+		}
+		return res, status.Errorf(codes.FailedPrecondition, "hook error: %v", err)
 	}
 	if !res.Allowed {
 		rejectMsg := strings.TrimSpace(res.Message)
 		if rejectMsg == "" {
 			rejectMsg = fmt.Sprintf("rejected by hook %s", res.RejectedBy)
 		}
-		return status.Errorf(codes.FailedPrecondition, "hook rejected (%s): %s", pushCtx.Operation, rejectMsg)
+		if outbox != nil {
+			outbox.RecordRejection(ctx, repo, meta.RefShards, traceParent, pushCtx, res, rejectMsg)
+		}
+		return res, status.Errorf(codes.FailedPrecondition, "hook rejected (%s): %s", pushCtx.Operation, rejectMsg)
 	}
-	return nil
+	return res, nil
 }

@@ -119,6 +119,21 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 			return nil, status.Errorf(codes.FailedPrecondition, "gitdata: MERGE_TOKEN_REQUIRED: check protected ref %s: %v", norm.baseRef, protErr)
 		}
 		if targetProtected && strings.TrimSpace(req.MergeToken) == "" {
+			if s.verdictOutbox != nil {
+				rejectCtx := buildWasmPushContextWithOptions(pushContextOptions{
+					Repo:      repoKey,
+					Meta:      repoMeta,
+					ActorID:   rpc.ActorIDFromContext(ctx),
+					Operation: wasm.OperationMergeRefs,
+					Updates:   []ddb.RefUpdate{{RefName: norm.baseRef, OldOID: baseOID, NewOID: headOID}},
+				})
+				s.verdictOutbox.RecordRejection(ctx, repoKey, repoMeta.RefShards, telemetry.TraceparentFromContext(ctx), rejectCtx, wasm.PipelineResult{
+					Allowed:      false,
+					RejectedBy:   "merge_token_guard",
+					Message:      "MERGE_TOKEN_REQUIRED",
+					ProtectedRef: true,
+				}, "MERGE_TOKEN_REQUIRED")
+			}
 			return nil, status.Errorf(codes.PermissionDenied, "gitdata: MERGE_TOKEN_REQUIRED: protected ref %s requires a valid Gate Merge Token", norm.baseRef)
 		}
 	}
@@ -214,6 +229,7 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 	}
 
 	if len(cmds) > 0 {
+		traceParent := telemetry.TraceparentFromContext(ctx)
 		pushCtx := buildWasmPushContextWithOptions(pushContextOptions{
 			Repo:              repoKey,
 			Meta:              repoMeta,
@@ -227,7 +243,8 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 		if packReader != nil {
 			reader = NewPackObjectReaderAdapter(packReader)
 		}
-		if err := evaluateRefWriteHooks(ctx, s.hookEngine, pushCtx, reader); err != nil {
+		hookRes, err := evaluateRefWriteHooks(ctx, s.hookEngine, s.verdictOutbox, repoKey, repoMeta, traceParent, pushCtx, reader)
+		if err != nil {
 			return nil, err
 		}
 
@@ -253,12 +270,13 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 			ManifestShards: repoMeta.ManifestShards,
 			Epoch:          commitEpoch,
 			OriginRegion:   originRegion,
-			TraceParent:    telemetry.TraceparentFromContext(ctx),
+			TraceParent:    traceParent,
 			DecisionID:     decisionID,
 			ObjectFormat:   objFormat,
 			Updates:        cmds,
 			Pack:           packUpload,
 			MergeTokenJTI:  mergeTokenJTIFromAuth(gateAuth),
+			Verdict:        BuildAcceptedVerdict(pushCtx, hookRes, time.Now().UTC()),
 		}); err != nil {
 			if errors.Is(err, ddb.ErrMergeTokenReplayed) {
 				return nil, status.Error(codes.PermissionDenied, "gitdata: MERGE_TOKEN_INVALID: merge token jti already used")
