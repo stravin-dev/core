@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 
+	"stravin.dev/core/internal/hooks/ruleset"
 	"stravin.dev/core/internal/lease"
 	"stravin.dev/core/internal/storage/ddb"
 	"stravin.dev/core/internal/storage/s3"
@@ -41,22 +42,29 @@ type SecretCipher interface {
 // Service coordinates repository registration, Tier 1 Wasm hook deployment,
 // and Tier 2 webhook configuration across DynamoDB, S3, and KMS.
 type Service struct {
-	ddb    RepoStore
-	s3     WasmStore
-	cipher SecretCipher
+	ddb            RepoStore
+	s3             WasmStore
+	cipher         SecretCipher
+	policyVerifier *ruleset.EnvelopeVerifier
 }
 
 // NewService constructs an admin Service. s3Store and cipher may be nil when
 // only subcommands that do not require them are invoked.
-func NewService(ddbStore RepoStore, s3Store WasmStore, cipher SecretCipher) (*Service, error) {
+func NewService(ddbStore RepoStore, s3Store WasmStore, cipher SecretCipher, opts ...ServiceOption) (*Service, error) {
 	if ddbStore == nil {
 		return nil, errors.New("admin: ddb store is required")
 	}
-	return &Service{
+	svc := &Service{
 		ddb:    ddbStore,
 		s3:     s3Store,
 		cipher: cipher,
-	}, nil
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(svc)
+		}
+	}
+	return svc, nil
 }
 
 // RegisterRepoInput configures a new repository META item.

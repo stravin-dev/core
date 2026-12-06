@@ -269,6 +269,28 @@ func OrgHooksKey(tenantID tenant.TenantID, orgID string) (Key, error) {
 	return Key{PK: fmt.Sprintf("T#%s#ORG#%s", tenantID, orgID), SK: "HOOKS"}, nil
 }
 
+// RepoRulesetPolicyKey returns PK=T#{tenant}#REPO#{repo}, SK=RULESET_POLICY.
+func RepoRulesetPolicyKey(repo tenant.RepoKey) (Key, error) {
+	if err := repo.Validate(); err != nil {
+		return Key{}, err
+	}
+	return Key{PK: repo.DynamoPrefix(), SK: "RULESET_POLICY"}, nil
+}
+
+// OrgRulesetPolicyKey returns PK=T#{tenant}#ORG#{org_id}, SK=RULESET_POLICY.
+func OrgRulesetPolicyKey(tenantID tenant.TenantID, orgID string) (Key, error) {
+	if err := tenantID.Validate(); err != nil {
+		return Key{}, err
+	}
+	if err := validateNonEmpty("org_id", orgID); err != nil {
+		return Key{}, err
+	}
+	if strings.Contains(orgID, "#") {
+		return Key{}, fmt.Errorf("%w: org_id must not contain '#': %q", ErrInvalidInput, orgID)
+	}
+	return Key{PK: fmt.Sprintf("T#%s#ORG#%s", tenantID, orgID), SK: "RULESET_POLICY"}, nil
+}
+
 // WebhooksKey returns PK=T#{tenant}#REPO#{repo}, SK=WEBHOOKS.
 func WebhooksKey(repo tenant.RepoKey) (Key, error) {
 	if err := repo.Validate(); err != nil {
