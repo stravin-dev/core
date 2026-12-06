@@ -18,25 +18,27 @@ import (
 type Metrics struct {
 	region string
 
-	requestsTotal           metric.Int64Counter
-	requestDuration         metric.Float64Histogram
-	cacheHits               metric.Int64Counter
-	cacheMisses             metric.Int64Counter
-	cacheBytesUsed          metric.Int64Gauge
-	s3PackFetches           metric.Int64Counter
-	auxIndexRefreshFailures metric.Int64Counter
-	uploadPackQueueWait     metric.Float64Histogram
-	uploadPackQueueTimeouts metric.Int64Counter
+	requestsTotal               metric.Int64Counter
+	requestDuration             metric.Float64Histogram
+	cacheHits                   metric.Int64Counter
+	cacheMisses                 metric.Int64Counter
+	cacheBytesUsed              metric.Int64Gauge
+	s3PackFetches               metric.Int64Counter
+	auxIndexRefreshFailures     metric.Int64Counter
+	uploadPackQueueWait         metric.Float64Histogram
+	uploadPackQueueTimeouts     metric.Int64Counter
+	hookVerdictAuditWriteFailed metric.Int64Counter
 
-	promRequestsOK              atomic.Int64
-	promRequestsErr             atomic.Int64
-	promCacheHits               atomic.Int64
-	promCacheMisses             atomic.Int64
-	promCacheBytes              atomic.Int64
-	promS3FetchesOK             atomic.Int64
-	promS3FetchesErr            atomic.Int64
-	promAuxIndexRefreshFailures atomic.Int64
-	promUploadPackQueueTimeouts atomic.Int64
+	promRequestsOK                  atomic.Int64
+	promRequestsErr                 atomic.Int64
+	promCacheHits                   atomic.Int64
+	promCacheMisses                 atomic.Int64
+	promCacheBytes                  atomic.Int64
+	promS3FetchesOK                 atomic.Int64
+	promS3FetchesErr                atomic.Int64
+	promAuxIndexRefreshFailures     atomic.Int64
+	promUploadPackQueueTimeouts     atomic.Int64
+	promHookVerdictAuditWriteFailed atomic.Int64
 }
 
 // NewMetrics initializes bounded-cardinality OTel instruments via GuardedMeter.
@@ -80,18 +82,22 @@ func NewMetrics(tp *telemetry.Provider, region string) *Metrics {
 	queueTimeouts, _ := meter.Int64Counter("stravin_node_upload_pack_queue_timeouts_total",
 		metric.WithDescription("Upload-pack requests rejected after waiting past queue timeout"),
 	)
+	verdictWriteFailed, _ := meter.Int64Counter("hook_verdict_audit_write_failed",
+		metric.WithDescription("Failed DynamoDB HV# hook verdict audit writes (fail-closed with best-effort direct NATS publish)"),
+	)
 
 	return &Metrics{
-		region:                  region,
-		requestsTotal:           reqTotal,
-		requestDuration:         reqDur,
-		cacheHits:               hits,
-		cacheMisses:             misses,
-		cacheBytesUsed:          bytesUsed,
-		s3PackFetches:           s3Fetches,
-		auxIndexRefreshFailures: auxIndexFailures,
-		uploadPackQueueWait:     queueWait,
-		uploadPackQueueTimeouts: queueTimeouts,
+		region:                      region,
+		requestsTotal:               reqTotal,
+		requestDuration:             reqDur,
+		cacheHits:                   hits,
+		cacheMisses:                 misses,
+		cacheBytesUsed:              bytesUsed,
+		s3PackFetches:               s3Fetches,
+		auxIndexRefreshFailures:     auxIndexFailures,
+		uploadPackQueueWait:         queueWait,
+		uploadPackQueueTimeouts:     queueTimeouts,
+		hookVerdictAuditWriteFailed: verdictWriteFailed,
 	}
 }
 
@@ -206,6 +212,27 @@ func (m *Metrics) RecordUploadPackQueueTimeout(ctx context.Context) {
 	}
 }
 
+// RecordHookVerdictAuditWriteFailed records a failed HV# DynamoDB verdict write (ADR-0007 §4.4).
+func (m *Metrics) RecordHookVerdictAuditWriteFailed(ctx context.Context) {
+	if m == nil {
+		return
+	}
+	m.promHookVerdictAuditWriteFailed.Add(1)
+	if m.hookVerdictAuditWriteFailed != nil {
+		m.hookVerdictAuditWriteFailed.Add(ctx, 1, metric.WithAttributes(
+			telemetry.AttrRegion.String(m.region),
+		))
+	}
+}
+
+// HookVerdictAuditWriteFailedCount returns the in-process count of failed HV# audit writes.
+func (m *Metrics) HookVerdictAuditWriteFailedCount() int64 {
+	if m == nil {
+		return 0
+	}
+	return m.promHookVerdictAuditWriteFailed.Load()
+}
+
 // ServeHTTP exposes bounded-cardinality Prometheus metrics at /metrics.
 func (m *Metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
@@ -232,7 +259,10 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 			"stravin_node_aux_index_refresh_failures_total{region=%q} %d\n"+
 			"# HELP stravin_node_upload_pack_queue_timeouts_total Upload-pack requests rejected due to queue timeout.\n"+
 			"# TYPE stravin_node_upload_pack_queue_timeouts_total counter\n"+
-			"stravin_node_upload_pack_queue_timeouts_total{region=%q} %d\n",
+			"stravin_node_upload_pack_queue_timeouts_total{region=%q} %d\n"+
+			"# HELP hook_verdict_audit_write_failed Failed DynamoDB HV# hook verdict audit writes.\n"+
+			"# TYPE hook_verdict_audit_write_failed counter\n"+
+			"hook_verdict_audit_write_failed{region=%q} %d\n",
 		m.region, m.promRequestsOK.Load(),
 		m.region, m.promRequestsErr.Load(),
 		m.region, m.promCacheHits.Load(),
@@ -242,5 +272,6 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 		m.region, m.promS3FetchesErr.Load(),
 		m.region, m.promAuxIndexRefreshFailures.Load(),
 		m.region, m.promUploadPackQueueTimeouts.Load(),
+		m.region, m.promHookVerdictAuditWriteFailed.Load(),
 	)
 }

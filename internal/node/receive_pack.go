@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
@@ -54,6 +55,7 @@ type ReceivePackConfig struct {
 	Committer               PushCommitter
 	LeaseRefresher          *LeaseRefresher
 	HookEngine              HookEvaluator
+	VerdictOutbox           *VerdictOutbox
 	PrincipalClaimsVerifier PrincipalClaimsVerifier
 	RequirePrincipalClaims  bool
 	ThinCompleter           pack.ThinPackCompleter
@@ -72,6 +74,7 @@ type ReceivePackHandler struct {
 	committer               PushCommitter
 	leaseRefresher          *LeaseRefresher
 	hookEngine              HookEvaluator
+	verdictOutbox           *VerdictOutbox
 	principalClaimsVerifier PrincipalClaimsVerifier
 	requirePrincipalClaims  bool
 	thinCompleter           pack.ThinPackCompleter
@@ -124,6 +127,7 @@ func NewReceivePackHandler(cfg ReceivePackConfig) (*ReceivePackHandler, error) {
 		committer:               cfg.Committer,
 		leaseRefresher:          cfg.LeaseRefresher,
 		hookEngine:              cfg.HookEngine,
+		verdictOutbox:           cfg.VerdictOutbox,
 		principalClaimsVerifier: cfg.PrincipalClaimsVerifier,
 		requirePrincipalClaims:  cfg.RequirePrincipalClaims,
 		thinCompleter:           completer,
@@ -366,9 +370,17 @@ func (h *ReceivePackHandler) HandleReceivePack(ctx context.Context, meta rpc.Req
 		PackReader:    packReader,
 	})
 
+	traceParent := telemetry.TraceparentFromContext(ctx)
+	if traceParent == "" {
+		traceParent = meta.TraceParent
+	}
+
 	stderrLines := formatHookWarnings(overlapRes.HookResult.Warnings)
 	if overlapRes.HookErr != nil {
 		msg := fmt.Sprintf("hook error: %v", overlapRes.HookErr)
+		if h.verdictOutbox != nil {
+			h.verdictOutbox.RecordRejection(ctx, repo, repoMeta.RefShards, traceParent, overlapRes.PushCtx, overlapRes.HookResult, msg)
+		}
 		stderrLines = append(stderrLines, "remote: "+msg+"\n")
 		return h.sendAllRejected(stream, reportStatus, useSideBand, "unpack ok", cmds, msg, stderrLines)
 	}
@@ -376,6 +388,9 @@ func (h *ReceivePackHandler) HandleReceivePack(ctx context.Context, meta rpc.Req
 		rejectMsg := strings.TrimSpace(overlapRes.HookResult.Message)
 		if rejectMsg == "" {
 			rejectMsg = fmt.Sprintf("rejected by hook %s", overlapRes.HookResult.RejectedBy)
+		}
+		if h.verdictOutbox != nil {
+			h.verdictOutbox.RecordRejection(ctx, repo, repoMeta.RefShards, traceParent, overlapRes.PushCtx, overlapRes.HookResult, rejectMsg)
 		}
 		stderrLines = append(stderrLines, "remote: "+rejectMsg+"\n")
 		statuses := buildHookRejectStatuses(cmds, overlapRes.HookResult, rejectMsg)
@@ -410,9 +425,9 @@ func (h *ReceivePackHandler) HandleReceivePack(ctx context.Context, meta rpc.Req
 	if packSHA256 != "" {
 		ddbSpan.SetAttributes(telemetry.AttrPackID.String(packSHA256))
 	}
-	traceParent := telemetry.TraceparentFromContext(ddbCtx)
-	if traceParent == "" {
-		traceParent = meta.TraceParent
+	ddbTraceParent := telemetry.TraceparentFromContext(ddbCtx)
+	if ddbTraceParent == "" {
+		ddbTraceParent = traceParent
 	}
 
 	_, commitErr := h.committer.CommitPush(ddbCtx, ddb.CommitPushInput{
@@ -421,10 +436,11 @@ func (h *ReceivePackHandler) HandleReceivePack(ctx context.Context, meta rpc.Req
 		ManifestShards: repoMeta.ManifestShards,
 		Epoch:          currentLease.Epoch,
 		OriginRegion:   originRegion,
-		TraceParent:    traceParent,
+		TraceParent:    ddbTraceParent,
 		ObjectFormat:   objFormat,
 		Updates:        cmds,
 		Pack:           packUpload,
+		Verdict:        BuildAcceptedVerdict(overlapRes.PushCtx, overlapRes.HookResult, time.Now().UTC()),
 	})
 	if commitErr != nil {
 		recordSpanError(ddbSpan, commitErr)
@@ -679,6 +695,7 @@ type pushOverlapRequest struct {
 
 type pushOverlapResult struct {
 	S3Err      error
+	PushCtx    wasm.PushContext
 	HookResult wasm.PipelineResult
 	HookErr    error
 }
@@ -752,6 +769,7 @@ func (c *pushOverlapCoordinator) Execute(ctx context.Context, req pushOverlapReq
 			}
 
 			pipeRes, err := c.hookEngine.EvaluatePush(hookCtx, pushCtx, reader)
+			res.PushCtx = pushCtx
 			res.HookResult = pipeRes
 			res.HookErr = err
 			if err != nil {

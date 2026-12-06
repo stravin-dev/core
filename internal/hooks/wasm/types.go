@@ -180,6 +180,7 @@ type PushContext struct {
 	RepoID            string
 	OrgID             string
 	AncestorOrgIDs    []string
+	DefaultBranch     string
 	ActorID           string
 	Principal         *PrincipalClaims
 	PushOptions       []string
@@ -343,14 +344,38 @@ type HookOutcome struct {
 	CacheHit    bool
 }
 
+// RuleOutcomeSummary carries a single rule evaluation outcome across the native
+// ruleset / Wasm hook boundary for verdict outbox emission (ADR-0007 §4.4).
+type RuleOutcomeSummary struct {
+	ScopeType       string
+	ScopeID         string
+	RulesetID       string
+	PolicyVersion   int64
+	Enforcement     string
+	RuleID          string
+	RuleType        string
+	Ref             string
+	Result          string
+	Message         string
+	BypassActorID   string
+	BypassActorType string
+	BypassMode      string
+	BypassReason    string
+}
+
 // PipelineResult is the aggregate outcome of evaluating all matching Tier 1 hooks for a push.
 type PipelineResult struct {
-	Allowed      bool
-	RejectedBy   string
-	Message      string
-	RefVerdicts  []RefVerdict
-	Warnings     []string
-	HookOutcomes []HookOutcome
+	Allowed          bool
+	RejectedBy       string
+	Message          string
+	RefVerdicts      []RefVerdict
+	Warnings         []string
+	HookOutcomes     []HookOutcome
+	RulesetEvaluated bool
+	ProtectedRef     bool
+	BundleSHA256s    []string
+	RuleOutcomes     []RuleOutcomeSummary
+	DeferredRuleIDs  []string
 }
 
 // EngineConfig configures resource guardrails, caching, and bulkhead concurrency for Engine.

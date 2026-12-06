@@ -109,6 +109,9 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 		return nil, err
 	}
 
+	traceParent := telemetry.TraceparentFromContext(ctx)
+	actorID := rpc.ActorIDFromContext(ctx)
+
 	// ADR-0007 §0.1/§0.2: on an active PR-protected target, MergeRefs without a Gate
 	// Merge Token fails fast with MERGE_TOKEN_REQUIRED before spawning git merge.
 	var targetProtected bool
@@ -119,6 +122,10 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 			return nil, status.Errorf(codes.FailedPrecondition, "gitdata: MERGE_TOKEN_REQUIRED: check protected ref %s: %v", norm.baseRef, protErr)
 		}
 		if targetProtected && strings.TrimSpace(req.MergeToken) == "" {
+			s.recordMergeRefsRejection(ctx, repoKey, repoMeta, traceParent, actorID,
+				[]ddb.RefUpdate{{RefName: norm.baseRef, OldOID: baseOID, NewOID: headOID}},
+				"MERGE_TOKEN_REQUIRED",
+			)
 			return nil, status.Errorf(codes.PermissionDenied, "gitdata: MERGE_TOKEN_REQUIRED: protected ref %s requires a valid Gate Merge Token", norm.baseRef)
 		}
 	}
@@ -170,22 +177,22 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 	var gateAuth *wasm.GateAuthorization
 	if token := strings.TrimSpace(req.MergeToken); token != "" {
 		if s.mergeTokenVerifier == nil {
+			s.recordMergeRefsRejection(ctx, repoKey, repoMeta, traceParent, actorID, cmds, "MERGE_TOKEN_INVALID: merge token verifier not configured")
 			return nil, status.Error(codes.PermissionDenied, "gitdata: MERGE_TOKEN_INVALID: merge token verifier not configured")
 		}
 		verified, verifyErr := s.mergeTokenVerifier.VerifyMergeToken(ctx, token, repoKey, cmds)
 		if verifyErr != nil {
+			s.recordMergeRefsRejection(ctx, repoKey, repoMeta, traceParent, actorID, cmds, "MERGE_TOKEN_INVALID: "+verifyErr.Error())
 			return nil, status.Errorf(codes.PermissionDenied, "gitdata: MERGE_TOKEN_INVALID: %v", verifyErr)
 		}
 		gateAuth = verified
 	}
 	if targetProtected && (gateAuth == nil || !gateAuth.Verified || gateAuth.TargetRef != norm.baseRef) {
+		s.recordMergeRefsRejection(ctx, repoKey, repoMeta, traceParent, actorID, cmds, "MERGE_TOKEN_REQUIRED")
 		return nil, status.Errorf(codes.PermissionDenied, "gitdata: MERGE_TOKEN_REQUIRED: protected ref %s requires a valid Gate Merge Token", norm.baseRef)
 	}
 
-	var (
-		principalClaims *wasm.PrincipalClaims
-		actorID         = rpc.ActorIDFromContext(ctx)
-	)
+	var principalClaims *wasm.PrincipalClaims
 	// Valid Gate Merge Token skips principal-claims resolution (ADR-0007 §0.2 step 6).
 	if gateAuth == nil || !gateAuth.Verified {
 		var claimsErr error
@@ -227,7 +234,8 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 		if packReader != nil {
 			reader = NewPackObjectReaderAdapter(packReader)
 		}
-		if err := evaluateRefWriteHooks(ctx, s.hookEngine, pushCtx, reader); err != nil {
+		hookRes, err := evaluateRefWriteHooks(ctx, s.hookEngine, s.verdictOutbox, repoKey, repoMeta, traceParent, pushCtx, reader)
+		if err != nil {
 			return nil, err
 		}
 
@@ -253,14 +261,16 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 			ManifestShards: repoMeta.ManifestShards,
 			Epoch:          commitEpoch,
 			OriginRegion:   originRegion,
-			TraceParent:    telemetry.TraceparentFromContext(ctx),
+			TraceParent:    traceParent,
 			DecisionID:     decisionID,
 			ObjectFormat:   objFormat,
 			Updates:        cmds,
 			Pack:           packUpload,
 			MergeTokenJTI:  mergeTokenJTIFromAuth(gateAuth),
+			Verdict:        BuildAcceptedVerdict(pushCtx, hookRes, time.Now().UTC()),
 		}); err != nil {
 			if errors.Is(err, ddb.ErrMergeTokenReplayed) {
+				s.recordMergeRefsRejection(ctx, repoKey, repoMeta, traceParent, actorID, cmds, "MERGE_TOKEN_INVALID: merge token jti already used")
 				return nil, status.Error(codes.PermissionDenied, "gitdata: MERGE_TOKEN_INVALID: merge token jti already used")
 			}
 			if errors.Is(err, ddb.ErrRefCASConflict) {
@@ -295,6 +305,33 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 		HeadOID:         headOID,
 		Strategy:        norm.strategy,
 	}, nil
+}
+
+func (s *GitDataServer) recordMergeRefsRejection(
+	ctx context.Context,
+	repoKey tenant.RepoKey,
+	repoMeta ddb.RepoMeta,
+	traceParent string,
+	actorID string,
+	cmds []ddb.RefUpdate,
+	reason string,
+) {
+	if s.verdictOutbox == nil {
+		return
+	}
+	rejectCtx := buildWasmPushContextWithOptions(pushContextOptions{
+		Repo:      repoKey,
+		Meta:      repoMeta,
+		ActorID:   actorID,
+		Operation: wasm.OperationMergeRefs,
+		Updates:   cmds,
+	})
+	s.verdictOutbox.RecordRejection(ctx, repoKey, repoMeta.RefShards, traceParent, rejectCtx, wasm.PipelineResult{
+		Allowed:      false,
+		RejectedBy:   "merge_token_guard",
+		Message:      reason,
+		ProtectedRef: true,
+	}, reason)
 }
 
 func parseAndIndexPackBytes(

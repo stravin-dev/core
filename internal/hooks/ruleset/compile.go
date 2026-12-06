@@ -66,6 +66,33 @@ func CompilePolicy(policy PolicyData) (*CompiledPolicy, error) {
 	return cp, nil
 }
 
+// HasActivePRRuleForRef reports whether cp contains any active branch ruleset
+// matching (repoID, refName) with an A2/A3 PR-protection rule requiring a Gate Merge Token.
+func (cp *CompiledPolicy) HasActivePRRuleForRef(repoID, refName, defaultBranch string) bool {
+	if cp == nil {
+		return false
+	}
+	for i := range cp.Rulesets {
+		rs := &cp.Rulesets[i]
+		if rs.raw.Enforcement != EnforcementActive || rs.raw.TargetCategory != CategoryBranch {
+			continue
+		}
+		if !rs.matchesRepo(cp.Scope.ScopeType, repoID) {
+			continue
+		}
+		if !rs.matchesRef(refName, defaultBranch) {
+			continue
+		}
+		for _, cr := range rs.rules {
+			switch cr.raw.Type {
+			case RulePullRequestApprovals, RuleCodeOwnersReview, RuleRequiredStatusChecks, RuleMergeQueue:
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func compileRuleset(scopeType string, rs Ruleset) (compiledRuleset, error) {
 	reqReason := true
 	if rs.RequireBypassReason != nil {

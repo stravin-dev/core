@@ -31,6 +31,7 @@ type GateOpsServerConfig struct {
 	Committer           PushCommitter
 	LeaseRefresher      *LeaseRefresher
 	HookEngine          HookEvaluator
+	VerdictOutbox       *VerdictOutbox
 	MergeTokenVerifier  MergeTokenVerifier
 	ProtectedRefs       ProtectedRefChecker
 	ScopedTokenVerifier PrincipalClaimsVerifier
@@ -47,6 +48,7 @@ type GateOpsServer struct {
 	committer           PushCommitter
 	leaseRefresher      *LeaseRefresher
 	hookEngine          HookEvaluator
+	verdictOutbox       *VerdictOutbox
 	mergeTokenVerifier  MergeTokenVerifier
 	protectedRefs       ProtectedRefChecker
 	scopedTokenVerifier PrincipalClaimsVerifier
@@ -83,6 +85,7 @@ func NewGateOpsServer(cfg GateOpsServerConfig) (*GateOpsServer, error) {
 		committer:           cfg.Committer,
 		leaseRefresher:      cfg.LeaseRefresher,
 		hookEngine:          cfg.HookEngine,
+		verdictOutbox:       cfg.VerdictOutbox,
 		mergeTokenVerifier:  cfg.MergeTokenVerifier,
 		protectedRefs:       cfg.ProtectedRefs,
 		scopedTokenVerifier: cfg.ScopedTokenVerifier,
@@ -210,13 +213,20 @@ func (s *GateOpsServer) handleAtomicRefCAS(
 		}
 	}
 
+	traceParent := telemetry.TraceparentFromContext(ctx)
 	var gateAuth *wasm.GateAuthorization
 	if token := strings.TrimSpace(req.MergeToken); token != "" {
 		if s.mergeTokenVerifier == nil {
+			if s.verdictOutbox != nil {
+				s.recordGateOpsRejection(ctx, repoKey, repoMeta, traceParent, actorID, cmds, "MERGE_TOKEN_INVALID: merge token verifier not configured")
+			}
 			return nil, status.Error(codes.PermissionDenied, "gateops: MERGE_TOKEN_INVALID: merge token verifier not configured")
 		}
 		verified, err := s.mergeTokenVerifier.VerifyMergeToken(ctx, token, repoKey, cmds)
 		if err != nil {
+			if s.verdictOutbox != nil {
+				s.recordGateOpsRejection(ctx, repoKey, repoMeta, traceParent, actorID, cmds, "MERGE_TOKEN_INVALID: "+err.Error())
+			}
 			return nil, status.Errorf(codes.PermissionDenied, "gateops: MERGE_TOKEN_INVALID: %v", err)
 		}
 		gateAuth = verified
@@ -232,6 +242,9 @@ func (s *GateOpsServer) handleAtomicRefCAS(
 				return nil, status.Errorf(codes.FailedPrecondition, "gateops: MERGE_TOKEN_REQUIRED: check protected ref %s: %v", c.RefName, protErr)
 			}
 			if protected && (gateAuth == nil || !gateAuth.Verified || gateAuth.TargetRef != c.RefName) {
+				if s.verdictOutbox != nil {
+					s.recordGateOpsRejection(ctx, repoKey, repoMeta, traceParent, actorID, cmds, "MERGE_TOKEN_REQUIRED")
+				}
 				return nil, status.Errorf(codes.PermissionDenied, "gateops: MERGE_TOKEN_REQUIRED: protected ref %s requires a valid Gate Merge Token", c.RefName)
 			}
 		}
@@ -262,7 +275,8 @@ func (s *GateOpsServer) handleAtomicRefCAS(
 		GateAuthorization: gateAuth,
 		Updates:           cmds,
 	})
-	if err := evaluateRefWriteHooks(ctx, s.hookEngine, pushCtx, nil); err != nil {
+	hookRes, err := evaluateRefWriteHooks(ctx, s.hookEngine, s.verdictOutbox, repoKey, repoMeta, traceParent, pushCtx, nil)
+	if err != nil {
 		return nil, err
 	}
 
@@ -286,13 +300,17 @@ func (s *GateOpsServer) handleAtomicRefCAS(
 		ManifestShards: repoMeta.ManifestShards,
 		Epoch:          commitEpoch,
 		OriginRegion:   originRegion,
-		TraceParent:    telemetry.TraceparentFromContext(ctx),
+		TraceParent:    traceParent,
 		DecisionID:     decisionID,
 		ObjectFormat:   objFormat,
 		Updates:        cmds,
 		MergeTokenJTI:  mergeTokenJTIFromAuth(gateAuth),
+		Verdict:        BuildAcceptedVerdict(pushCtx, hookRes, time.Now().UTC()),
 	}); err != nil {
 		if errors.Is(err, ddb.ErrMergeTokenReplayed) {
+			if s.verdictOutbox != nil {
+				s.recordGateOpsRejection(ctx, repoKey, repoMeta, traceParent, actorID, cmds, "MERGE_TOKEN_INVALID: merge token jti already used")
+			}
 			return nil, status.Error(codes.PermissionDenied, "gateops: MERGE_TOKEN_INVALID: merge token jti already used")
 		}
 		if errors.Is(err, ddb.ErrRefCASConflict) {
@@ -315,4 +333,28 @@ func (s *GateOpsServer) handleAtomicRefCAS(
 		Epoch:     uint64(commitEpoch),
 		Updates:   applied,
 	}, nil
+}
+
+func (s *GateOpsServer) recordGateOpsRejection(
+	ctx context.Context,
+	repoKey tenant.RepoKey,
+	repoMeta ddb.RepoMeta,
+	traceParent string,
+	actorID string,
+	cmds []ddb.RefUpdate,
+	reason string,
+) {
+	rejectCtx := buildWasmPushContextWithOptions(pushContextOptions{
+		Repo:      repoKey,
+		Meta:      repoMeta,
+		ActorID:   actorID,
+		Operation: wasm.OperationAtomicRefCAS,
+		Updates:   cmds,
+	})
+	s.verdictOutbox.RecordRejection(ctx, repoKey, repoMeta.RefShards, traceParent, rejectCtx, wasm.PipelineResult{
+		Allowed:      false,
+		RejectedBy:   "merge_token_guard",
+		Message:      reason,
+		ProtectedRef: true,
+	}, reason)
 }

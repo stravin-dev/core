@@ -166,6 +166,7 @@ func (s *GitDataServer) handleCreateCommitAndUpdateRef(
 		},
 	}
 
+	traceParent := telemetry.TraceparentFromContext(ctx)
 	pushCtx := buildWasmPushContextWithOptions(pushContextOptions{
 		Repo:      repoKey,
 		Meta:      repoMeta,
@@ -174,7 +175,8 @@ func (s *GitDataServer) handleCreateCommitAndUpdateRef(
 		Operation: wasm.OperationWebCommit,
 		Updates:   cmds,
 	})
-	if err := evaluateRefWriteHooks(ctx, s.hookEngine, pushCtx, NewPackObjectReaderAdapter(packReader)); err != nil {
+	hookRes, err := evaluateRefWriteHooks(ctx, s.hookEngine, s.verdictOutbox, repoKey, repoMeta, traceParent, pushCtx, NewPackObjectReaderAdapter(packReader))
+	if err != nil {
 		return nil, err
 	}
 
@@ -197,7 +199,7 @@ func (s *GitDataServer) handleCreateCommitAndUpdateRef(
 		ManifestShards: repoMeta.ManifestShards,
 		Epoch:          commitEpoch,
 		OriginRegion:   originRegion,
-		TraceParent:    telemetry.TraceparentFromContext(ctx),
+		TraceParent:    traceParent,
 		ObjectFormat:   objFormat,
 		Updates:        cmds,
 		Pack: &ddb.PackUpload{
@@ -205,6 +207,7 @@ func (s *GitDataServer) handleCreateCommitAndUpdateRef(
 			SizeBytes:    int64(len(commitRes.PackBytes)),
 			OriginRegion: originRegion,
 		},
+		Verdict: BuildAcceptedVerdict(pushCtx, hookRes, time.Now().UTC()),
 	}); err != nil {
 		if errors.Is(err, ddb.ErrRefCASConflict) {
 			return nil, status.Errorf(codes.FailedPrecondition, "gitdata: ref CAS conflict updating %s", norm.refName)

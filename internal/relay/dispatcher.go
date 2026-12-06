@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -19,9 +20,10 @@ const (
 	// SpanRelayPublish is the OpenTelemetry span name for JetStream outbox publishes.
 	SpanRelayPublish = "relay.publish"
 
-	defaultMaxAttempts    = 3
-	defaultInitialBackoff = 100 * time.Millisecond
-	defaultMaxBackoff     = 5 * time.Second
+	defaultMaxAttempts     = 3
+	defaultInitialBackoff  = 100 * time.Millisecond
+	defaultMaxBackoff      = 5 * time.Second
+	defaultVerdictDedupCap = 4096
 )
 
 // SleepFunc waits for duration d or returns early if ctx is cancelled.
@@ -53,6 +55,11 @@ type RelayDispatcher struct {
 	maxBackoff     time.Duration
 	sleep          SleepFunc
 	clock          func() time.Time
+
+	dedupMu      sync.Mutex
+	seenVerdicts map[string]struct{}
+	verdictOrder []string
+	verdictCap   int
 }
 
 // NewRelayDispatcher constructs a RelayDispatcher.
@@ -101,11 +108,20 @@ func NewRelayDispatcher(cfg DispatcherConfig) (*RelayDispatcher, error) {
 		maxBackoff:     cfg.MaxBackoff,
 		sleep:          cfg.Sleep,
 		clock:          cfg.Clock,
+		seenVerdicts:   make(map[string]struct{}),
+		verdictCap:     defaultVerdictDedupCap,
 	}, nil
 }
 
 // OnEvent builds the Standard Async Event Envelope and publishes it to NATS JetStream.
 func (d *RelayDispatcher) OnEvent(ctx context.Context, ev OutboxEvent) error {
+	if ev.Kind == EventKindHookVerdict && ev.Verdict != nil && ev.Verdict.VerdictID != "" {
+		if d.isVerdictSeen(ev.Verdict.VerdictID) {
+			d.metrics.RecordPublish(ctx, EventTypeHookVerdict, "duplicate")
+			return nil
+		}
+	}
+
 	attrs := telemetry.NewSpanAttrs().
 		TenantID(string(ev.Repo.TenantID)).
 		RepoID(string(ev.Repo.RepoID)).
@@ -181,6 +197,9 @@ func (d *RelayDispatcher) OnEvent(ctx context.Context, ev OutboxEvent) error {
 	for attempt := 1; attempt <= d.maxAttempts; attempt++ {
 		ack, pubErr := d.publisher.Publish(spanCtx, msg)
 		if pubErr == nil {
+			if ev.Kind == EventKindHookVerdict && ev.Verdict != nil && ev.Verdict.VerdictID != "" {
+				d.markVerdictSeen(ev.Verdict.VerdictID)
+			}
 			result := "ok"
 			if ack.Duplicate {
 				result = "duplicate"
@@ -214,6 +233,28 @@ func (d *RelayDispatcher) OnEvent(ctx context.Context, ev OutboxEvent) error {
 	span.RecordError(lastErr)
 	span.SetStatus(codes.Error, lastErr.Error())
 	return lastErr
+}
+
+func (d *RelayDispatcher) isVerdictSeen(verdictID string) bool {
+	d.dedupMu.Lock()
+	defer d.dedupMu.Unlock()
+	_, ok := d.seenVerdicts[verdictID]
+	return ok
+}
+
+func (d *RelayDispatcher) markVerdictSeen(verdictID string) {
+	d.dedupMu.Lock()
+	defer d.dedupMu.Unlock()
+	if _, exists := d.seenVerdicts[verdictID]; exists {
+		return
+	}
+	if d.verdictCap > 0 && len(d.verdictOrder) >= d.verdictCap {
+		oldest := d.verdictOrder[0]
+		d.verdictOrder = d.verdictOrder[1:]
+		delete(d.seenVerdicts, oldest)
+	}
+	d.seenVerdicts[verdictID] = struct{}{}
+	d.verdictOrder = append(d.verdictOrder, verdictID)
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
