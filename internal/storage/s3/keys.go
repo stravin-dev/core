@@ -54,6 +54,15 @@ func WasmHookKey(wasmSHA256 string) (string, error) {
 	return fmt.Sprintf("hooks/%s.wasm", sha), nil
 }
 
+// RulesetPolicyKey returns "policies/{bundle_sha256}.json".
+func RulesetPolicyKey(bundleSHA256 string) (string, error) {
+	sha, err := normalizeSHA256(bundleSHA256)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("policies/%s.json", sha), nil
+}
+
 // BundleKey returns "bundles/{tenant_id}/{repo_id}/latest.bundle".
 func BundleKey(repo tenant.RepoKey) (string, error) {
 	if err := repo.Validate(); err != nil {

@@ -1,0 +1,631 @@
+package ruleset
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+
+	"stravin.dev/core/internal/hooks/wasm"
+	"stravin.dev/core/internal/storage/ddb"
+)
+
+const (
+	defaultMaxCommitWalkPerRef = 1000
+	pushOptionBypassReasonKey  = "bypass-reason="
+)
+
+// EvaluatorConfig configures the fleet-wide native Go RulesetEvaluator.
+type EvaluatorConfig struct {
+	Cache                *PolicyCache
+	ContentPool          *wasm.ContentPool
+	RequireAncestorChain bool
+	MaxCommitWalkPerRef  uint32
+	Logger               *slog.Logger
+}
+
+// Evaluator evaluates built-in Branch, Tag, and Push rulesets natively in Go
+// across the ancestor scope chain [root_org, parent_orgs..., direct_org, repo]
+// without ever acquiring the Wasm bulkhead semaphore (ADR-0007 §5.2).
+type Evaluator struct {
+	cache                *PolicyCache
+	contentPool          *wasm.ContentPool
+	requireAncestorChain bool
+	maxCommitWalkPerRef  uint32
+	logger               *slog.Logger
+}
+
+// NewEvaluator constructs a validated native Go RulesetEvaluator.
+func NewEvaluator(cfg EvaluatorConfig) (*Evaluator, error) {
+	if cfg.Cache == nil {
+		return nil, fmt.Errorf("%w: policy cache is required", ErrInvalidPolicy)
+	}
+	pool := cfg.ContentPool
+	if pool == nil {
+		pool = wasm.NewContentPool(wasm.ContentPoolConfig{})
+	}
+	maxWalk := cfg.MaxCommitWalkPerRef
+	if maxWalk == 0 {
+		maxWalk = defaultMaxCommitWalkPerRef
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Evaluator{
+		cache:                cfg.Cache,
+		contentPool:          pool,
+		requireAncestorChain: cfg.RequireAncestorChain,
+		maxCommitWalkPerRef:  maxWalk,
+		logger:               logger,
+	}, nil
+}
+
+// Evaluate runs all matching active and evaluate-mode rulesets across the
+// repository's ancestor scope chain [root_org, parent_orgs..., direct_org, repo].
+// All active scopes must allow; shadow (evaluate) rulesets report outcomes
+// without blocking. Any policy load or verification failure fails closed.
+func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest, reader wasm.ObjectReader) (EvalResult, error) {
+	result := EvalResult{Allowed: true}
+	if len(req.Updates) == 0 {
+		return result, nil
+	}
+	if strings.TrimSpace(req.TenantID) == "" || strings.TrimSpace(req.RepoID) == "" {
+		return EvalResult{Allowed: false}, fmt.Errorf("%w: tenant_id and repo_id are required", ErrInvalidPolicy)
+	}
+	if e.requireAncestorChain && len(req.AncestorOrgIDs) == 0 {
+		return EvalResult{Allowed: false}, wasm.ErrMissingAncestorChain
+	}
+
+	scopes := make([]ScopeKey, 0, len(req.AncestorOrgIDs)+1)
+	for _, rawOrg := range req.AncestorOrgIDs {
+		orgID := strings.TrimSpace(rawOrg)
+		if orgID == "" {
+			return EvalResult{Allowed: false}, fmt.Errorf("%w: empty ancestor_org_id", ErrInvalidPolicy)
+		}
+		scopes = append(scopes, ScopeKey{
+			TenantID:  req.TenantID,
+			ScopeType: ScopeTypeOrg,
+			ScopeID:   orgID,
+		})
+	}
+	scopes = append(scopes, ScopeKey{
+		TenantID:  req.TenantID,
+		ScopeType: ScopeTypeRepo,
+		ScopeID:   req.RepoID,
+	})
+
+	policies := make([]*CompiledPolicy, 0, len(scopes))
+	for _, scope := range scopes {
+		cp, err := e.cache.GetScopePolicy(ctx, scope)
+		if err != nil {
+			// Fail closed on any policy load, signature, or corruption error.
+			return EvalResult{Allowed: false}, err
+		}
+		if cp != nil {
+			policies = append(policies, cp)
+			result.BundleSHA256s = append(result.BundleSHA256s, cp.BundleSHA256)
+		}
+	}
+	if len(policies) == 0 {
+		return result, nil
+	}
+
+	bypassReason := extractBypassReason(req.PushOptions)
+	var commitCache map[string][]wasm.CommitMeta
+
+	for _, policy := range policies {
+		for i := range policy.Rulesets {
+			rs := &policy.Rulesets[i]
+			if !rs.matchesRepo(policy.Scope.ScopeType, req.RepoID) {
+				continue
+			}
+
+			if rs.raw.TargetCategory == CategoryPush {
+				if err := e.evaluatePushRuleset(ctx, policy.Scope, rs, req, reader, bypassReason, &result); err != nil {
+					return EvalResult{Allowed: false}, err
+				}
+				continue
+			}
+
+			for _, upd := range req.Updates {
+				if !rs.matchesRef(upd.Ref, req.DefaultBranch) {
+					continue
+				}
+				if err := e.evaluateRefRuleset(ctx, policy.Scope, rs, req, upd, reader, bypassReason, &commitCache, &result); err != nil {
+					return EvalResult{Allowed: false}, err
+				}
+			}
+		}
+	}
+
+	return result, nil
+}
+
+func (e *Evaluator) evaluatePushRuleset(
+	ctx context.Context,
+	scope ScopeKey,
+	rs *compiledRuleset,
+	req EvalRequest,
+	reader wasm.ObjectReader,
+	bypassReason string,
+	result *EvalResult,
+) error {
+	if !rs.hasContentRules || rs.contentRules == nil {
+		return nil
+	}
+	newObjReader, ok := reader.(wasm.NewObjectReader)
+	if !ok || newObjReader == nil {
+		return nil
+	}
+
+	if err := e.contentPool.Acquire(ctx); err != nil {
+		return fmt.Errorf("hooks/ruleset: acquire content pool for ruleset %q: %w", rs.raw.RulesetID, err)
+	}
+	poolCtx, cancel := context.WithTimeout(ctx, e.contentPool.EffectiveContentBudget(0))
+	contentRes, evalErr := rs.contentRules.EvaluateStream(poolCtx, newObjReader.WalkNewObjects)
+	cancel()
+	e.contentPool.Release()
+	if evalErr != nil {
+		return fmt.Errorf("hooks/ruleset: content pass for ruleset %q: %w", rs.raw.RulesetID, evalErr)
+	}
+	result.DeferredRuleIDs = append(result.DeferredRuleIDs, contentRes.DeferredRuleIDs...)
+
+	violationsByRule := make(map[string]wasm.ContentViolation, len(contentRes.Violations))
+	for _, v := range contentRes.Violations {
+		if _, exists := violationsByRule[v.RuleID]; !exists {
+			violationsByRule[v.RuleID] = v
+		}
+	}
+
+	for _, cr := range rs.rules {
+		if !isContentRuleType(cr.raw.Type) {
+			continue
+		}
+		v, failed := violationsByRule[cr.raw.RuleID]
+		if !failed {
+			recordPass(scope, rs, cr, "", result)
+			continue
+		}
+		recordFailureOrBypass(scope, rs, cr, "", v.Message, req.Principal, bypassReason, result)
+	}
+	return nil
+}
+
+func (e *Evaluator) evaluateRefRuleset(
+	ctx context.Context,
+	scope ScopeKey,
+	rs *compiledRuleset,
+	req EvalRequest,
+	upd RefUpdate,
+	reader wasm.ObjectReader,
+	bypassReason string,
+	commitCache *map[string][]wasm.CommitMeta,
+	result *EvalResult,
+) error {
+	isCreate := ddb.IsZeroOID(upd.OldOIDHex)
+	isDelete := ddb.IsZeroOID(upd.NewOIDHex)
+	isUpdate := !isCreate && !isDelete
+	gateAuthed := gateAuthorizedForRef(req.GateAuthorization, upd.Ref)
+
+	for _, cr := range rs.rules {
+		var (
+			failed bool
+			msg    string
+		)
+
+		switch cr.raw.Type {
+		case RuleCreation:
+			if isCreate {
+				failed = true
+				msg = fmt.Sprintf("creation of %s is restricted by ruleset %s", upd.Ref, rs.raw.RulesetID)
+			}
+		case RuleDeletion:
+			if isDelete {
+				failed = true
+				msg = fmt.Sprintf("deletion of %s is blocked by ruleset %s", upd.Ref, rs.raw.RulesetID)
+			}
+		case RuleUpdate:
+			if isUpdate && !gateAuthed {
+				failed = true
+				msg = fmt.Sprintf("updates to %s are restricted by ruleset %s", upd.Ref, rs.raw.RulesetID)
+			}
+		case RuleNonFastForward:
+			if isUpdate && upd.OldOIDHex != upd.NewOIDHex && reader != nil {
+				commits, err := e.loadNewCommits(upd, reader, commitCache)
+				if err != nil {
+					return fmt.Errorf("hooks/ruleset: list commits for non_fast_forward on %s: %w", upd.Ref, err)
+				}
+				if !isFastForwardCommits(upd.OldOIDHex, commits) {
+					failed = true
+					msg = fmt.Sprintf("non-fast-forward update to %s is blocked by ruleset %s", upd.Ref, rs.raw.RulesetID)
+				}
+			}
+		case RulePullRequestApprovals, RuleCodeOwnersReview, RuleRequiredStatusChecks, RuleMergeQueue:
+			if rs.raw.Enforcement == EnforcementActive {
+				result.ProtectedRef = true
+			}
+			if !gateAuthed {
+				failed = true
+				msg = fmt.Sprintf("%s: %s requires a Gate Merge Token (%s)", ErrMergeTokenRequired.Error(), upd.Ref, cr.raw.Type)
+			}
+		case RuleBranchNamePattern:
+			if isCreate {
+				shortName := strings.TrimPrefix(upd.Ref, "refs/heads/")
+				if !matchTextRule(cr, shortName) {
+					failed = true
+					msg = fmt.Sprintf("branch name %q violates pattern rule %s", shortName, cr.raw.RuleID)
+				}
+			}
+		case RuleTagNamePattern:
+			if isCreate {
+				shortName := strings.TrimPrefix(upd.Ref, "refs/tags/")
+				if !matchTextRule(cr, shortName) {
+					failed = true
+					msg = fmt.Sprintf("tag name %q violates pattern rule %s", shortName, cr.raw.RuleID)
+				}
+			}
+		case RuleRequiredLinearHistory, RuleRequiredSignoff,
+			RuleCommitMessagePattern, RuleCommitAuthorEmailPattern,
+			RuleCommitterEmailPattern, RuleRequiredSignatures:
+			if !isDelete && reader != nil {
+				commits, err := e.loadNewCommits(upd, reader, commitCache)
+				if err != nil {
+					return fmt.Errorf("hooks/ruleset: list commits for %s on %s: %w", cr.raw.Type, upd.Ref, err)
+				}
+				failed, msg = e.evaluateCommitRule(ctx, cr, commits, reader)
+			}
+		}
+
+		if !failed {
+			recordPass(scope, rs, cr, upd.Ref, result)
+			continue
+		}
+		recordFailureOrBypass(scope, rs, cr, upd.Ref, msg, req.Principal, bypassReason, result)
+	}
+	return nil
+}
+
+func (e *Evaluator) loadNewCommits(
+	upd RefUpdate,
+	reader wasm.ObjectReader,
+	commitCache *map[string][]wasm.CommitMeta,
+) ([]wasm.CommitMeta, error) {
+	key := upd.OldOIDHex + ".." + upd.NewOIDHex
+	if *commitCache != nil {
+		if commits, ok := (*commitCache)[key]; ok {
+			return commits, nil
+		}
+	}
+	var (
+		commits []wasm.CommitMeta
+		err     error
+	)
+	if dual, ok := reader.(wasm.DualHashObjectReader); ok {
+		commits, err = dual.ListNewCommitsByHex(upd.OldOIDHex, upd.NewOIDHex, e.maxCommitWalkPerRef)
+	} else {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if *commitCache == nil {
+		*commitCache = make(map[string][]wasm.CommitMeta, 2)
+	}
+	(*commitCache)[key] = commits
+	return commits, nil
+}
+
+func (e *Evaluator) evaluateCommitRule(
+	ctx context.Context,
+	cr compiledRule,
+	commits []wasm.CommitMeta,
+	reader wasm.ObjectReader,
+) (bool, string) {
+	switch cr.raw.Type {
+	case RuleRequiredLinearHistory:
+		for _, c := range commits {
+			if len(c.EffectiveParentHexes()) > 1 {
+				return true, fmt.Sprintf("commit %s is a merge commit; linear history required", c.EffectiveOIDHex())
+			}
+		}
+	case RuleRequiredSignoff:
+		for _, c := range commits {
+			if !hasSignedOffByTrailer(c.Message) {
+				return true, fmt.Sprintf("commit %s is missing Signed-off-by trailer", c.EffectiveOIDHex())
+			}
+		}
+	case RuleCommitMessagePattern:
+		for _, c := range commits {
+			if !matchTextRule(cr, c.Message) {
+				return true, fmt.Sprintf("commit %s message violates pattern rule %s", c.EffectiveOIDHex(), cr.raw.RuleID)
+			}
+		}
+	case RuleCommitAuthorEmailPattern:
+		for _, c := range commits {
+			if !matchTextRule(cr, c.Author.Email) {
+				return true, fmt.Sprintf("commit %s author email %q violates rule %s", c.EffectiveOIDHex(), c.Author.Email, cr.raw.RuleID)
+			}
+		}
+	case RuleCommitterEmailPattern:
+		for _, c := range commits {
+			if !matchTextRule(cr, c.Committer.Email) {
+				return true, fmt.Sprintf("commit %s committer email %q violates rule %s", c.EffectiveOIDHex(), c.Committer.Email, cr.raw.RuleID)
+			}
+		}
+	case RuleRequiredSignatures:
+		sigReader, ok := reader.(wasm.SignatureStatusReader)
+		if !ok || sigReader == nil {
+			return true, "commit signature verification unavailable (fail closed)"
+		}
+		for _, c := range commits {
+			if err := e.contentPool.Acquire(ctx); err != nil {
+				return true, fmt.Sprintf("commit %s signature verification pool error: %v", c.EffectiveOIDHex(), err)
+			}
+			poolCtx, cancel := context.WithTimeout(ctx, e.contentPool.EffectiveContentBudget(0))
+			sigRes, err := sigReader.GetSignatureStatus(poolCtx, c.EffectiveOIDHex())
+			cancel()
+			e.contentPool.Release()
+			if err != nil {
+				return true, fmt.Sprintf("commit %s signature verification error: %v", c.EffectiveOIDHex(), err)
+			}
+			if sigRes.Status != wasm.SignatureVerified {
+				return true, fmt.Sprintf("commit %s signature status %s (VERIFIED required)", c.EffectiveOIDHex(), sigRes.Status)
+			}
+		}
+	}
+	return false, ""
+}
+
+func recordPass(scope ScopeKey, rs *compiledRuleset, cr compiledRule, ref string, result *EvalResult) {
+	if rs.raw.Enforcement == EnforcementEvaluate {
+		result.ShadowOutcomes = append(result.ShadowOutcomes, RuleOutcome{
+			ScopeType:     scope.ScopeType,
+			ScopeID:       scope.ScopeID,
+			RulesetID:     rs.raw.RulesetID,
+			PolicyVersion: rs.raw.PolicyVersion,
+			Enforcement:   rs.raw.Enforcement,
+			RuleID:        cr.raw.RuleID,
+			RuleType:      cr.raw.Type,
+			Ref:           ref,
+			Result:        RuleResultEvaluatePassed,
+		})
+		return
+	}
+	result.RuleOutcomes = append(result.RuleOutcomes, RuleOutcome{
+		ScopeType:     scope.ScopeType,
+		ScopeID:       scope.ScopeID,
+		RulesetID:     rs.raw.RulesetID,
+		PolicyVersion: rs.raw.PolicyVersion,
+		Enforcement:   rs.raw.Enforcement,
+		RuleID:        cr.raw.RuleID,
+		RuleType:      cr.raw.Type,
+		Ref:           ref,
+		Result:        RuleResultPass,
+	})
+}
+
+func recordFailureOrBypass(
+	scope ScopeKey,
+	rs *compiledRuleset,
+	cr compiledRule,
+	ref, msg string,
+	principal PrincipalClaims,
+	bypassReason string,
+	result *EvalResult,
+) {
+	if rs.raw.Enforcement == EnforcementEvaluate {
+		// Shadow mode never blocks; report outcome for compliance visibility.
+		result.ShadowOutcomes = append(result.ShadowOutcomes, RuleOutcome{
+			ScopeType:     scope.ScopeType,
+			ScopeID:       scope.ScopeID,
+			RulesetID:     rs.raw.RulesetID,
+			PolicyVersion: rs.raw.PolicyVersion,
+			Enforcement:   rs.raw.Enforcement,
+			RuleID:        cr.raw.RuleID,
+			RuleType:      cr.raw.Type,
+			Ref:           ref,
+			Result:        RuleResultEvaluateFailed,
+			Message:       msg,
+		})
+		return
+	}
+
+	if actor, mode, reason, ok := matchDirectPushBypass(cr, rs, scope, principal, bypassReason); ok {
+		resCode := RuleResultBypassed
+		if mode == BypassModeExempt {
+			resCode = RuleResultExempt
+		}
+		result.RuleOutcomes = append(result.RuleOutcomes, RuleOutcome{
+			ScopeType:       scope.ScopeType,
+			ScopeID:         scope.ScopeID,
+			RulesetID:       rs.raw.RulesetID,
+			PolicyVersion:   rs.raw.PolicyVersion,
+			Enforcement:     rs.raw.Enforcement,
+			RuleID:          cr.raw.RuleID,
+			RuleType:        cr.raw.Type,
+			Ref:             ref,
+			Result:          resCode,
+			Message:         msg,
+			BypassActorID:   principal.ActorID,
+			BypassActorType: actor.ActorType,
+			BypassMode:      mode,
+			BypassReason:    reason,
+		})
+		return
+	}
+
+	result.Allowed = false
+	if result.RejectedBy == "" {
+		result.RejectedBy = fmt.Sprintf("%s/%s", rs.raw.RulesetID, cr.raw.RuleID)
+		result.Message = msg
+	}
+	result.RuleOutcomes = append(result.RuleOutcomes, RuleOutcome{
+		ScopeType:     scope.ScopeType,
+		ScopeID:       scope.ScopeID,
+		RulesetID:     rs.raw.RulesetID,
+		PolicyVersion: rs.raw.PolicyVersion,
+		Enforcement:   rs.raw.Enforcement,
+		RuleID:        cr.raw.RuleID,
+		RuleType:      cr.raw.Type,
+		Ref:           ref,
+		Result:        RuleResultFail,
+		Message:       msg,
+	})
+}
+
+func matchDirectPushBypass(
+	cr compiledRule,
+	rs *compiledRuleset,
+	scope ScopeKey,
+	principal PrincipalClaims,
+	bypassReason string,
+) (BypassActor, string, string, bool) {
+	if len(cr.effectiveBypassActors) == 0 || strings.TrimSpace(principal.ActorID) == "" {
+		return BypassActor{}, "", "", false
+	}
+
+	for _, actor := range cr.effectiveBypassActors {
+		// pull_request_only actors are always blocked on Core push/ref-write paths (ADR-0007 §3.2).
+		if actor.BypassMode == BypassModePullRequestOnly {
+			continue
+		}
+		if !principalMatchesActor(scope, principal, actor) {
+			continue
+		}
+		if actor.BypassMode == BypassModeExempt {
+			if actor.ActorType == ActorTypeApp && principal.ActorKind == ActorTypeApp {
+				return actor, BypassModeExempt, actor.ExemptReason, true
+			}
+			continue
+		}
+		if actor.BypassMode == BypassModeAlways {
+			if rs.requireBypassReason && (bypassReason == "" || len(bypassReason) > MaxBypassReasonLen) {
+				continue
+			}
+			return actor, BypassModeAlways, bypassReason, true
+		}
+	}
+	return BypassActor{}, "", "", false
+}
+
+func principalMatchesActor(scope ScopeKey, p PrincipalClaims, actor BypassActor) bool {
+	switch actor.ActorType {
+	case ActorTypeOrgRole:
+		if scope.ScopeType != ScopeTypeOrg {
+			return false
+		}
+		for _, r := range p.OrgRoles {
+			if r.OrgID == scope.ScopeID && roleAtLeast(r.Role, actor.ActorRef) {
+				return true
+			}
+		}
+		return false
+	case ActorTypeRepoRole:
+		if scope.ScopeType != ScopeTypeRepo {
+			return false
+		}
+		return roleAtLeast(p.RepoRole, actor.ActorRef)
+	case ActorTypeTeam:
+		// ADR-0007 §5.1: fail closed for team actors when team_ids_truncated is true.
+		if p.TeamIDsTruncated {
+			return false
+		}
+		for _, tid := range p.TeamIDs {
+			if tid == actor.ActorRef {
+				return true
+			}
+		}
+		return false
+	case ActorTypeUser:
+		// Agents acting on_behalf_of a human never inherit that human's bypass authority.
+		return p.ActorKind == "human" && p.ActorID == actor.ActorRef
+	case ActorTypeApp:
+		return p.ActorKind == ActorTypeApp && p.ActorID == actor.ActorRef
+	default:
+		return false
+	}
+}
+
+func roleAtLeast(actual, required string) bool {
+	return roleRank(actual) > 0 && roleRank(actual) >= roleRank(required)
+}
+
+func roleRank(role string) int {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "read":
+		return 1
+	case "write":
+		return 2
+	case "maintainer":
+		return 3
+	case "admin":
+		return 4
+	case "owner":
+		return 5
+	default:
+		return 0
+	}
+}
+
+func gateAuthorizedForRef(auth *GateAuthorization, ref string) bool {
+	if auth == nil || !auth.Verified {
+		return false
+	}
+	return auth.TargetRef == "" || auth.TargetRef == ref
+}
+
+func extractBypassReason(pushOptions []string) string {
+	for _, opt := range pushOptions {
+		if val, ok := strings.CutPrefix(opt, pushOptionBypassReasonKey); ok {
+			return strings.TrimSpace(val)
+		}
+	}
+	return ""
+}
+
+func isFastForwardCommits(oldOIDHex string, newCommits []wasm.CommitMeta) bool {
+	if len(newCommits) == 0 {
+		return true
+	}
+	for _, c := range newCommits {
+		for _, p := range c.EffectiveParentHexes() {
+			if p == oldOIDHex {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasSignedOffByTrailer(msg string) bool {
+	for _, line := range strings.Split(msg, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "Signed-off-by:") {
+			return true
+		}
+	}
+	return false
+}
+
+func matchTextRule(cr compiledRule, value string) bool {
+	var matched bool
+	op := strings.ToLower(strings.TrimSpace(cr.raw.Params.Operator))
+	switch op {
+	case "starts_with":
+		matched = strings.HasPrefix(value, cr.raw.Params.Pattern)
+	case "ends_with":
+		matched = strings.HasSuffix(value, cr.raw.Params.Pattern)
+	case "contains":
+		matched = strings.Contains(value, cr.raw.Params.Pattern)
+	default: // "regex"
+		if cr.patternRe != nil {
+			matched = cr.patternRe.MatchString(value)
+		} else {
+			matched = true
+		}
+	}
+	if cr.raw.Params.Negate {
+		return !matched
+	}
+	return matched
+}

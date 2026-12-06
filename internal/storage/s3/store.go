@@ -38,6 +38,7 @@ const (
 
 	contentTypeOctetStream = "application/octet-stream"
 	contentTypeWasm        = "application/wasm"
+	contentTypeJSON        = "application/json"
 )
 
 // API is the narrow AWS SDK v2 S3 client interface used by Store.
@@ -320,6 +321,26 @@ func (s *Store) PutWasmHook(ctx context.Context, wasmSHA256 string, wasmBytes []
 // GetWasmHook fetches an immutable content-addressed Wasm hook binary.
 func (s *Store) GetWasmHook(ctx context.Context, wasmSHA256 string) ([]byte, error) {
 	key, err := WasmHookKey(wasmSHA256)
+	if err != nil {
+		return nil, err
+	}
+	return s.GetObject(ctx, key)
+}
+
+// PutRulesetPolicy uploads an immutable content-addressed signed PolicyData
+// envelope under policies/{bundle_sha256}.json.
+func (s *Store) PutRulesetPolicy(ctx context.Context, bundleSHA256 string, policyDoc []byte) error {
+	key, err := RulesetPolicyKey(bundleSHA256)
+	if err != nil {
+		return err
+	}
+	return s.PutObject(ctx, key, policyDoc, contentTypeJSON)
+}
+
+// GetRulesetPolicy fetches an immutable content-addressed signed PolicyData
+// envelope from policies/{bundle_sha256}.json.
+func (s *Store) GetRulesetPolicy(ctx context.Context, bundleSHA256 string) ([]byte, error) {
+	key, err := RulesetPolicyKey(bundleSHA256)
 	if err != nil {
 		return nil, err
 	}
