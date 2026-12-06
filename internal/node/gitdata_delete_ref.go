@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"stravin.dev/core/internal/gitexec"
+	"stravin.dev/core/internal/hooks/wasm"
 	"stravin.dev/core/internal/lease"
 	"stravin.dev/core/internal/rpc"
 	"stravin.dev/core/internal/storage/ddb"
@@ -108,6 +109,23 @@ func (s *GitDataServer) handleDeleteRef(ctx context.Context, repoKey tenant.Repo
 			NewOID:  ddb.ZeroOIDForFormat(objFormat),
 		},
 	}
+
+	actorID := rpc.ActorIDFromContext(ctx)
+	if gateErr := validateGateRefWriteAuthorization(cmds, actorID); gateErr != nil {
+		return nil, status.Errorf(codes.PermissionDenied, "gitdata: %v", gateErr)
+	}
+
+	pushCtx := buildWasmPushContextWithOptions(pushContextOptions{
+		Repo:      repoKey,
+		Meta:      repoMeta,
+		ActorID:   actorID,
+		Operation: wasm.OperationDeleteRef,
+		Updates:   cmds,
+	})
+	if err := evaluateRefWriteHooks(ctx, s.hookEngine, pushCtx, nil); err != nil {
+		return nil, err
+	}
+
 	if _, err := s.committer.CommitPush(ctx, ddb.CommitPushInput{
 		Repo:           repoKey,
 		RefShards:      repoMeta.RefShards,

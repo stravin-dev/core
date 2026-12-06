@@ -94,11 +94,24 @@ func (r *Repository) PutOrgHooks(ctx context.Context, tenantID tenant.TenantID, 
 // GetEffectiveHooks returns org-inherited hooks (if orgID is non-empty) followed by repo hooks.
 // Missing org or repo hook items are treated as empty lists rather than errors.
 func (r *Repository) GetEffectiveHooks(ctx context.Context, repo tenant.RepoKey, orgID string) ([]HookConfig, error) {
+	if orgID == "" {
+		return r.GetEffectiveHooksChain(ctx, repo, nil)
+	}
+	return r.GetEffectiveHooksChain(ctx, repo, []string{orgID})
+}
+
+// GetEffectiveHooksChain returns ordered hooks across the full ancestor chain
+// [root_org, parent_orgs..., direct_org, repo]. Missing scope hook items are
+// treated as empty lists; any storage error or invalid org ID fails closed.
+func (r *Repository) GetEffectiveHooksChain(ctx context.Context, repo tenant.RepoKey, ancestorOrgIDs []string) ([]HookConfig, error) {
 	if err := repo.Validate(); err != nil {
 		return nil, err
 	}
+	if err := ValidateAncestorOrgIDs(ancestorOrgIDs); err != nil {
+		return nil, err
+	}
 	var merged []HookConfig
-	if orgID != "" {
+	for _, orgID := range ancestorOrgIDs {
 		orgHooks, err := r.GetOrgHooks(ctx, repo.TenantID, orgID)
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return nil, err

@@ -73,17 +73,37 @@ func (e *Engine) Close(ctx context.Context) error {
 	return firstErr
 }
 
-// EvaluatePush runs all configured hooks whose RefGlob matches at least one ref update.
-// Hooks execute in configured order and short-circuit on the first REJECT verdict.
+// EvaluatePush runs all configured hooks across the ancestor scope chain
+// [root_org, parent_orgs..., direct_org, repo] whose RefGlob matches at least one ref update.
+// All scopes must allow: hooks execute in scope order and short-circuit on the first REJECT verdict.
 func (e *Engine) EvaluatePush(ctx context.Context, pushCtx PushContext, reader ObjectReader) (PipelineResult, error) {
 	result := PipelineResult{Allowed: true}
 	if e.store == nil || len(pushCtx.Updates) == 0 {
 		return result, nil
 	}
 
-	hooks, err := e.store.ListHooks(ctx, pushCtx.TenantID, pushCtx.RepoID, pushCtx.OrgID)
+	for _, rawOrgID := range pushCtx.AncestorOrgIDs {
+		if strings.TrimSpace(rawOrgID) == "" {
+			return PipelineResult{Allowed: false}, fmt.Errorf("%w: empty ancestor_org_id in push context", ErrInvalidConfig)
+		}
+	}
+
+	ancestors := pushCtx.EffectiveAncestorOrgIDs()
+	if e.cfg.RequireAncestorChain && len(ancestors) == 0 {
+		return PipelineResult{Allowed: false}, ErrMissingAncestorChain
+	}
+
+	var (
+		hooks []HookConfig
+		err   error
+	)
+	if chainStore, ok := e.store.(HookChainConfigStore); ok {
+		hooks, err = chainStore.ListHooksForChain(ctx, pushCtx.TenantID, pushCtx.RepoID, ancestors)
+	} else {
+		hooks, err = e.store.ListHooks(ctx, pushCtx.TenantID, pushCtx.RepoID, pushCtx.EffectiveDirectOrgID())
+	}
 	if err != nil {
-		return PipelineResult{}, fmt.Errorf("hooks/wasm: list hooks: %w", err)
+		return PipelineResult{Allowed: false}, fmt.Errorf("hooks/wasm: list hooks: %w", err)
 	}
 
 	for _, hook := range hooks {

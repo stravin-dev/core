@@ -62,6 +62,7 @@ type RequestMeta struct {
 	GitProtocol string
 	CommitOID   string
 	RefGlobs    []string
+	ActorID     string
 }
 
 // Validate checks that TenantID, RepoID, Operation, and optional TraceParent/GitProtocol/CommitOID/RefGlobs are well-formed.
@@ -91,6 +92,9 @@ func (m RequestMeta) Validate() error {
 		if g == "" || strings.ContainsAny(g, "\r\n\x00") {
 			return errors.New("rpc: invalid ref_glob header")
 		}
+	}
+	if m.ActorID != "" && strings.ContainsAny(m.ActorID, "\r\n\x00") {
+		return errors.New("rpc: invalid actor_id header")
 	}
 	return nil
 }
@@ -147,6 +151,11 @@ func InjectMetadata(ctx context.Context, meta RequestMeta) (context.Context, err
 	} else {
 		md.Delete(HeaderRefGlob)
 	}
+	if meta.ActorID != "" {
+		md.Set(HeaderActorID, meta.ActorID)
+	} else {
+		md.Delete(HeaderActorID)
+	}
 	return metadata.NewOutgoingContext(ctx, md), nil
 }
 
@@ -168,6 +177,7 @@ func ExtractMetadata(ctx context.Context) (RequestMeta, error) {
 		GitProtocol: firstValue(md, HeaderGitProtocol),
 		CommitOID:   firstValue(md, HeaderCommitOID),
 		RefGlobs:    refGlobs,
+		ActorID:     firstValue(md, HeaderActorID),
 	}
 	if err := meta.Validate(); err != nil {
 		return RequestMeta{}, status.Error(codes.InvalidArgument, err.Error())

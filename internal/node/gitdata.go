@@ -76,6 +76,7 @@ type GitDataServerConfig struct {
 	Committer      PushCommitter
 	MetaUpdater    MetaUpdater
 	LeaseRefresher *LeaseRefresher
+	HookEngine     HookEvaluator
 	Telemetry      *telemetry.Provider
 	Metrics        *Metrics
 	Logger         *slog.Logger
@@ -93,6 +94,7 @@ type GitDataServer struct {
 	committer      PushCommitter
 	metaUpdater    MetaUpdater
 	leaseRefresher *LeaseRefresher
+	hookEngine     HookEvaluator
 	region         lease.Region
 	tracer         trace.Tracer
 	metrics        *Metrics
@@ -134,6 +136,7 @@ func NewGitDataServer(cfg GitDataServerConfig) (*GitDataServer, error) {
 		committer:      cfg.Committer,
 		metaUpdater:    cfg.MetaUpdater,
 		leaseRefresher: cfg.LeaseRefresher,
+		hookEngine:     cfg.HookEngine,
 		region:         lease.Region(strings.TrimSpace(cfg.Region)),
 		tracer:         tp.Tracer("stravin-node"),
 		metrics:        metrics,
