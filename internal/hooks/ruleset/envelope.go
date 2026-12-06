@@ -14,7 +14,7 @@ import (
 	"fmt"
 	"strings"
 
-	"stravin.dev/core/internal/edge"
+	"stravin.dev/core/internal/jwks"
 )
 
 // PolicyEnvelope wraps a serialized PolicyData payload with a versioned,
@@ -114,20 +114,20 @@ func SignPolicyEnvelopeES256(policy PolicyData, kid string, priv *ecdsa.PrivateK
 }
 
 // EnvelopeVerifier verifies signed PolicyEnvelope documents using an agile
-// edge.KeyProvider (JWKS) and edge.VerifierRegistry (classical + PQC algorithms).
+// jwks.KeyProvider (JWKS) and jwks.VerifierRegistry (classical + PQC algorithms).
 type EnvelopeVerifier struct {
-	keys      edge.KeyProvider
-	verifiers *edge.VerifierRegistry
+	keys      jwks.KeyProvider
+	verifiers *jwks.VerifierRegistry
 }
 
 // NewEnvelopeVerifier constructs a fail-closed EnvelopeVerifier.
-// If verifiers is nil, edge.DefaultVerifierRegistry() (EdDSA, ES256, RS256) is used.
-func NewEnvelopeVerifier(keys edge.KeyProvider, verifiers *edge.VerifierRegistry) (*EnvelopeVerifier, error) {
+// If verifiers is nil, jwks.DefaultVerifierRegistry() (EdDSA, ES256, RS256) is used.
+func NewEnvelopeVerifier(keys jwks.KeyProvider, verifiers *jwks.VerifierRegistry) (*EnvelopeVerifier, error) {
 	if keys == nil {
 		return nil, errors.New("hooks/ruleset: key provider is required")
 	}
 	if verifiers == nil {
-		verifiers = edge.DefaultVerifierRegistry()
+		verifiers = jwks.DefaultVerifierRegistry()
 	}
 	return &EnvelopeVerifier{
 		keys:      keys,

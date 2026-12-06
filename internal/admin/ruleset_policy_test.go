@@ -17,19 +17,19 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
-	"stravin.dev/core/internal/edge"
 	"stravin.dev/core/internal/hooks/ruleset"
+	"stravin.dev/core/internal/jwks"
 	"stravin.dev/core/internal/rpc"
 	"stravin.dev/core/internal/storage/ddb"
 	"stravin.dev/core/internal/tenant"
 )
 
-type staticAdminKeys map[string]edge.JWK
+type staticAdminKeys map[string]jwks.JWK
 
-func (s staticAdminKeys) ResolveKey(_ context.Context, kid string) (edge.JWK, error) {
+func (s staticAdminKeys) ResolveKey(_ context.Context, kid string) (jwks.JWK, error) {
 	k, ok := s[kid]
 	if !ok {
-		return edge.JWK{}, edge.ErrKeyNotFound
+		return jwks.JWK{}, jwks.ErrKeyNotFound
 	}
 	return k, nil
 }

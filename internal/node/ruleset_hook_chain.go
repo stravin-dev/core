@@ -188,16 +188,42 @@ func buildRulesetEvalRequest(ctx context.Context, pushCtx wasm.PushContext, look
 		}
 	}
 
+	principal := ruleset.PrincipalClaims{
+		ActorID: pushCtx.ActorID,
+	}
+	if pushCtx.Principal != nil {
+		principal.ActorID = pushCtx.Principal.ActorID
+		if principal.ActorID == "" {
+			principal.ActorID = pushCtx.ActorID
+		}
+		principal.ActorKind = pushCtx.Principal.ActorKind
+		principal.OnBehalfOf = pushCtx.Principal.OnBehalfOf
+		principal.RepoRole = pushCtx.Principal.RepoRole
+		principal.TeamIDs = pushCtx.Principal.TeamIDs
+		principal.TeamIDsTruncated = pushCtx.Principal.TeamIDsTruncated
+		if pushCtx.Principal.ClaimsEpoch > 0 {
+			principal.ClaimsEpoch = uint64(pushCtx.Principal.ClaimsEpoch)
+		}
+		if len(pushCtx.Principal.OrgRoles) > 0 {
+			principal.OrgRoles = make([]ruleset.OrgRoleClaim, 0, len(pushCtx.Principal.OrgRoles))
+			for _, r := range pushCtx.Principal.OrgRoles {
+				principal.OrgRoles = append(principal.OrgRoles, ruleset.OrgRoleClaim{
+					OrgID: r.OrgID,
+					Role:  r.Role,
+				})
+			}
+		}
+	}
+
 	return ruleset.EvalRequest{
-		TenantID:       pushCtx.TenantID,
-		RepoID:         pushCtx.RepoID,
-		AncestorOrgIDs: pushCtx.EffectiveAncestorOrgIDs(),
-		DefaultBranch:  defaultBranch,
-		Operation:      pushCtx.Operation,
-		ObjectFormat:   pushCtx.EffectiveObjectFormat(),
-		Principal: ruleset.PrincipalClaims{
-			ActorID: pushCtx.ActorID,
-		},
+		TenantID:          pushCtx.TenantID,
+		RepoID:            pushCtx.RepoID,
+		AncestorOrgIDs:    pushCtx.EffectiveAncestorOrgIDs(),
+		DefaultBranch:     defaultBranch,
+		Operation:         pushCtx.Operation,
+		ObjectFormat:      pushCtx.EffectiveObjectFormat(),
+		Principal:         principal,
+		PushOptions:       pushCtx.PushOptions,
 		GateAuthorization: gateAuth,
 		Updates:           updates,
 	}

@@ -11,19 +11,19 @@ import (
 	"time"
 
 	"stravin.dev/core/internal/admin"
-	"stravin.dev/core/internal/edge"
 	"stravin.dev/core/internal/hooks/ruleset"
 	"stravin.dev/core/internal/hooks/wasm"
+	"stravin.dev/core/internal/jwks"
 	"stravin.dev/core/internal/storage/ddb"
 	"stravin.dev/core/internal/tenant"
 )
 
-type staticNodeKeys map[string]edge.JWK
+type staticNodeKeys map[string]jwks.JWK
 
-func (s staticNodeKeys) ResolveKey(_ context.Context, kid string) (edge.JWK, error) {
+func (s staticNodeKeys) ResolveKey(_ context.Context, kid string) (jwks.JWK, error) {
 	k, ok := s[kid]
 	if !ok {
-		return edge.JWK{}, edge.ErrKeyNotFound
+		return jwks.JWK{}, jwks.ErrKeyNotFound
 	}
 	return k, nil
 }

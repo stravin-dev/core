@@ -13,15 +13,15 @@ import (
 	"errors"
 	"testing"
 
-	"stravin.dev/core/internal/edge"
+	"stravin.dev/core/internal/jwks"
 )
 
-type staticKeyProvider map[string]edge.JWK
+type staticKeyProvider map[string]jwks.JWK
 
-func (s staticKeyProvider) ResolveKey(_ context.Context, kid string) (edge.JWK, error) {
+func (s staticKeyProvider) ResolveKey(_ context.Context, kid string) (jwks.JWK, error) {
 	k, ok := s[kid]
 	if !ok {
-		return edge.JWK{}, edge.ErrKeyNotFound
+		return jwks.JWK{}, jwks.ErrKeyNotFound
 	}
 	return k, nil
 }
@@ -201,15 +201,15 @@ func TestEnvelopeVerifier_SecurityFailClosed(t *testing.T) {
 	})
 }
 
-// mockPQCVerifier proves crypto-agility via edge.VerifierRegistry (e.g. ML-DSA-65).
+// mockPQCVerifier proves crypto-agility via jwks.VerifierRegistry (e.g. ML-DSA-65).
 type mockPQCVerifier struct{}
 
 func (mockPQCVerifier) Alg() string { return "ML-DSA-65" }
-func (mockPQCVerifier) ParseJWK(doc edge.JWKDocument) (crypto.PublicKey, error) {
-	return edge.ParseAKPPublicKey(doc, "ML-DSA-65")
+func (mockPQCVerifier) ParseJWK(doc jwks.JWKDocument) (crypto.PublicKey, error) {
+	return jwks.ParseAKPPublicKey(doc, "ML-DSA-65")
 }
 func (mockPQCVerifier) Verify(pub crypto.PublicKey, signingInput, sig []byte) bool {
-	akp, ok := pub.(edge.AKPPublicKey)
+	akp, ok := pub.(jwks.AKPPublicKey)
 	if !ok {
 		return false
 	}
@@ -218,13 +218,13 @@ func (mockPQCVerifier) Verify(pub crypto.PublicKey, signingInput, sig []byte) bo
 }
 
 func TestEnvelopeVerifier_AgileCustomPQCAlgorithm(t *testing.T) {
-	reg := edge.DefaultVerifierRegistry()
+	reg := jwks.DefaultVerifierRegistry()
 	if err := reg.Register(mockPQCVerifier{}); err != nil {
 		t.Fatalf("Register(ML-DSA-65): %v", err)
 	}
 	pubBytes := []byte("pqc-pub-key-material")
 	keys := staticKeyProvider{
-		"gate-pqc-1": {Kid: "gate-pqc-1", Alg: "ML-DSA-65", PublicKey: edge.AKPPublicKey{Alg: "ML-DSA-65", Pub: pubBytes}},
+		"gate-pqc-1": {Kid: "gate-pqc-1", Alg: "ML-DSA-65", PublicKey: jwks.AKPPublicKey{Alg: "ML-DSA-65", Pub: pubBytes}},
 	}
 	verifier, err := NewEnvelopeVerifier(keys, reg)
 	if err != nil {
