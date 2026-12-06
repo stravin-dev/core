@@ -162,7 +162,10 @@ func (v *JWKSPrincipalClaimsVerifier) VerifyPrincipalClaims(
 	if subtle.ConstantTimeCompare([]byte(raw.TenantID), []byte(repo.TenantID)) != 1 {
 		return nil, errors.New("principal claims tenant_id mismatch")
 	}
-	if strings.TrimSpace(raw.RepoID) != "" && subtle.ConstantTimeCompare([]byte(raw.RepoID), []byte(repo.RepoID)) != 1 {
+	if strings.TrimSpace(raw.RepoID) == "" {
+		return nil, errors.New("principal claims missing repo_id")
+	}
+	if subtle.ConstantTimeCompare([]byte(raw.RepoID), []byte(repo.RepoID)) != 1 {
 		return nil, errors.New("principal claims repo_id mismatch")
 	}
 	if err := v.validateTimestamps(raw); err != nil {

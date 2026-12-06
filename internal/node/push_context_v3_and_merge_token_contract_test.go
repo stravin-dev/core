@@ -707,6 +707,439 @@ func TestReceivePack_PushOptionsAndVerifiedPrincipalClaims(t *testing.T) {
 	}
 }
 
+type countingCommitter struct {
+	inner   *fakeMergeCommitter
+	commits atomic.Int64
+}
+
+func (c *countingCommitter) CommitPush(ctx context.Context, in ddb.CommitPushInput) (ddb.CommitPushResult, error) {
+	c.commits.Add(1)
+	return c.inner.CommitPush(ctx, in)
+}
+
+func tamperJWTSegment(t *testing.T, tok string, segmentIdx int) string {
+	t.Helper()
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		t.Fatalf("expected 3-part JWS, got %d parts", len(parts))
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[segmentIdx])
+	if err != nil {
+		t.Fatalf("decode segment %d: %v", segmentIdx, err)
+	}
+	if len(raw) == 0 {
+		t.Fatalf("segment %d is empty", segmentIdx)
+	}
+	raw[0] ^= 0xff
+	parts[segmentIdx] = base64.RawURLEncoding.EncodeToString(raw)
+	return strings.Join(parts, ".")
+}
+
+func TestJWKSPrincipalClaimsVerifier_SecurityRejections(t *testing.T) {
+	trustedPriv, trustedKS := newEd25519KeySet(t, "claims-k1")
+	roguePriv, _ := newEd25519KeySet(t, "claims-k1")
+	now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+
+	verifier, err := NewJWKSPrincipalClaimsVerifier(JWKSPrincipalClaimsVerifierConfig{
+		Issuer:      DefaultEdgeClaimsIssuer,
+		Audience:    "stravin-node",
+		KeyProvider: trustedKS,
+		ClockSkew:   0,
+		Now:         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewJWKSPrincipalClaimsVerifier: %v", err)
+	}
+
+	repo, err := tenant.NewRepoKey("acme", "monorepo")
+	if err != nil {
+		t.Fatalf("NewRepoKey: %v", err)
+	}
+
+	basePayload := func() map[string]any {
+		return map[string]any{
+			"iss":       DefaultEdgeClaimsIssuer,
+			"aud":       "stravin-node",
+			"tenant_id": string(repo.TenantID),
+			"repo_id":   string(repo.RepoID),
+			"iat":       now.Unix(),
+			"exp":       now.Unix() + 45,
+			"principal": wasm.PrincipalClaims{
+				ActorID:     "usr_alice",
+				ActorKind:   wasm.ActorKindHuman,
+				RepoRole:    "write",
+				TeamIDs:     []string{"team_core"},
+				ClaimsEpoch: 2,
+			},
+		}
+	}
+
+	sign := func(kid string, priv ed25519.PrivateKey, payload map[string]any) string {
+		tok, signErr := jwks.SignEd25519CompactJWS(kid, priv, payload)
+		if signErr != nil {
+			t.Fatalf("SignEd25519CompactJWS: %v", signErr)
+		}
+		return tok
+	}
+
+	// Positive control: unmodified valid token must pass.
+	validTok := sign("claims-k1", trustedPriv, basePayload())
+	got, err := verifier.VerifyPrincipalClaims(context.Background(), validTok, repo)
+	if err != nil {
+		t.Fatalf("valid token rejected: %v", err)
+	}
+	if got.ActorID != "usr_alice" || got.RepoRole != "write" {
+		t.Fatalf("unexpected verified claims: %+v", got)
+	}
+
+	tamperedPayload := basePayload()
+	tamperedPayload["principal"] = wasm.PrincipalClaims{
+		ActorID:     "usr_admin",
+		ActorKind:   wasm.ActorKindHuman,
+		RepoRole:    "admin",
+		ClaimsEpoch: 2,
+	}
+	tamperedPayloadBytes, err := json.Marshal(tamperedPayload)
+	if err != nil {
+		t.Fatalf("marshal tampered payload: %v", err)
+	}
+	validParts := strings.Split(validTok, ".")
+	tamperedPayloadTok := validParts[0] + "." + base64.RawURLEncoding.EncodeToString(tamperedPayloadBytes) + "." + validParts[2]
+
+	cases := []struct {
+		name  string
+		token string
+	}{
+		{name: "empty_token", token: ""},
+		{name: "malformed_jwt", token: "not-a-valid-jwt"},
+		{name: "forged_signature", token: tamperJWTSegment(t, validTok, 2)},
+		{name: "tampered_payload", token: tamperedPayloadTok},
+		{name: "wrong_key_same_kid", token: sign("claims-k1", roguePriv, basePayload())},
+		{name: "unknown_kid", token: sign("unknown-kid", trustedPriv, basePayload())},
+		{name: "untrusted_issuer", token: func() string {
+			p := basePayload()
+			p["iss"] = "evil-edge"
+			return sign("claims-k1", trustedPriv, p)
+		}()},
+		{name: "wrong_audience", token: func() string {
+			p := basePayload()
+			p["aud"] = "other-service"
+			return sign("claims-k1", trustedPriv, p)
+		}()},
+		{name: "wrong_tenant", token: func() string {
+			p := basePayload()
+			p["tenant_id"] = "other-tenant"
+			return sign("claims-k1", trustedPriv, p)
+		}()},
+		{name: "wrong_repo", token: func() string {
+			p := basePayload()
+			p["repo_id"] = "other-repo"
+			return sign("claims-k1", trustedPriv, p)
+		}()},
+		{name: "empty_repo_id", token: func() string {
+			p := basePayload()
+			p["repo_id"] = ""
+			return sign("claims-k1", trustedPriv, p)
+		}()},
+		{name: "whitespace_repo_id", token: func() string {
+			p := basePayload()
+			p["repo_id"] = "   "
+			return sign("claims-k1", trustedPriv, p)
+		}()},
+		{name: "expired", token: func() string {
+			p := basePayload()
+			p["iat"] = now.Unix() - 70
+			p["exp"] = now.Unix() - 10
+			return sign("claims-k1", trustedPriv, p)
+		}()},
+		{name: "lifetime_over_60s", token: func() string {
+			p := basePayload()
+			p["exp"] = now.Unix() + 61
+			return sign("claims-k1", trustedPriv, p)
+		}()},
+		{name: "iat_in_future", token: func() string {
+			p := basePayload()
+			p["iat"] = now.Unix() + 10
+			p["exp"] = now.Unix() + 50
+			return sign("claims-k1", trustedPriv, p)
+		}()},
+		{name: "missing_actor_id", token: func() string {
+			p := basePayload()
+			p["principal"] = wasm.PrincipalClaims{ActorKind: wasm.ActorKindHuman, RepoRole: "write"}
+			return sign("claims-k1", trustedPriv, p)
+		}()},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if claims, verifyErr := verifier.VerifyPrincipalClaims(context.Background(), tc.token, repo); verifyErr == nil {
+				t.Fatalf("%s: expected error, got claims %+v", tc.name, claims)
+			}
+		})
+	}
+}
+
+func TestReceivePack_RejectsForgedAndInvalidPrincipalClaims(t *testing.T) {
+	edgePriv, edgeKS := newEd25519KeySet(t, "edge-k1")
+	roguePriv, _ := newEd25519KeySet(t, "edge-k1")
+	now := time.Now().UTC()
+
+	claimsVerifier, err := NewJWKSPrincipalClaimsVerifier(JWKSPrincipalClaimsVerifierConfig{
+		Issuer:      DefaultEdgeClaimsIssuer,
+		KeyProvider: edgeKS,
+		ClockSkew:   0,
+		Now:         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewJWKSPrincipalClaimsVerifier: %v", err)
+	}
+
+	buildHeader := func(kid string, priv ed25519.PrivateKey, tenantID, repoID, issuer string, iat, exp int64) string {
+		tok, signErr := jwks.SignEd25519CompactJWS(kid, priv, map[string]any{
+			"iss":       issuer,
+			"tenant_id": tenantID,
+			"repo_id":   repoID,
+			"iat":       iat,
+			"exp":       exp,
+			"principal": wasm.PrincipalClaims{
+				ActorID:     "agt_01JE",
+				ActorKind:   wasm.ActorKindAgent,
+				OnBehalfOf:  "usr_alice",
+				RepoRole:    "write",
+				TeamIDs:     []string{"team_agents"},
+				ClaimsEpoch: 5,
+			},
+		})
+		if signErr != nil {
+			t.Fatalf("SignEd25519CompactJWS: %v", signErr)
+		}
+		return tok
+	}
+
+	type testCase struct {
+		name                   string
+		requirePrincipalClaims bool
+		reportStatus           bool
+		makeHeader             func(repo tenant.RepoKey) string
+		wantRPCError           bool
+	}
+
+	cases := []testCase{
+		{
+			name:                   "missing_header_when_required",
+			requirePrincipalClaims: true,
+			reportStatus:           true,
+			makeHeader:             func(tenant.RepoKey) string { return "" },
+			wantRPCError:           true,
+		},
+		{
+			name:                   "forged_garbage_header",
+			requirePrincipalClaims: true,
+			reportStatus:           true,
+			makeHeader:             func(tenant.RepoKey) string { return "forged.claims.header" },
+		},
+		{
+			name:                   "forged_signature",
+			requirePrincipalClaims: true,
+			reportStatus:           true,
+			makeHeader: func(repo tenant.RepoKey) string {
+				valid := buildHeader("edge-k1", edgePriv, string(repo.TenantID), string(repo.RepoID), DefaultEdgeClaimsIssuer, now.Unix(), now.Unix()+45)
+				return tamperJWTSegment(t, valid, 2)
+			},
+		},
+		{
+			name:                   "tampered_payload",
+			requirePrincipalClaims: true,
+			reportStatus:           true,
+			makeHeader: func(repo tenant.RepoKey) string {
+				valid := buildHeader("edge-k1", edgePriv, string(repo.TenantID), string(repo.RepoID), DefaultEdgeClaimsIssuer, now.Unix(), now.Unix()+45)
+				return tamperJWTSegment(t, valid, 1)
+			},
+		},
+		{
+			name:                   "wrong_key_untrusted_signer",
+			requirePrincipalClaims: true,
+			reportStatus:           true,
+			makeHeader: func(repo tenant.RepoKey) string {
+				return buildHeader("edge-k1", roguePriv, string(repo.TenantID), string(repo.RepoID), DefaultEdgeClaimsIssuer, now.Unix(), now.Unix()+45)
+			},
+		},
+		{
+			name:                   "unknown_kid",
+			requirePrincipalClaims: true,
+			reportStatus:           true,
+			makeHeader: func(repo tenant.RepoKey) string {
+				return buildHeader("rogue-k9", edgePriv, string(repo.TenantID), string(repo.RepoID), DefaultEdgeClaimsIssuer, now.Unix(), now.Unix()+45)
+			},
+		},
+		{
+			name:                   "untrusted_issuer",
+			requirePrincipalClaims: true,
+			reportStatus:           true,
+			makeHeader: func(repo tenant.RepoKey) string {
+				return buildHeader("edge-k1", edgePriv, string(repo.TenantID), string(repo.RepoID), "evil-edge", now.Unix(), now.Unix()+45)
+			},
+		},
+		{
+			name:                   "wrong_tenant",
+			requirePrincipalClaims: true,
+			reportStatus:           true,
+			makeHeader: func(repo tenant.RepoKey) string {
+				return buildHeader("edge-k1", edgePriv, "other-tenant", string(repo.RepoID), DefaultEdgeClaimsIssuer, now.Unix(), now.Unix()+45)
+			},
+		},
+		{
+			name:                   "wrong_repo",
+			requirePrincipalClaims: true,
+			reportStatus:           true,
+			makeHeader: func(repo tenant.RepoKey) string {
+				return buildHeader("edge-k1", edgePriv, string(repo.TenantID), "other-repo", DefaultEdgeClaimsIssuer, now.Unix(), now.Unix()+45)
+			},
+		},
+		{
+			name:                   "empty_repo_id",
+			requirePrincipalClaims: true,
+			reportStatus:           true,
+			makeHeader: func(repo tenant.RepoKey) string {
+				return buildHeader("edge-k1", edgePriv, string(repo.TenantID), "", DefaultEdgeClaimsIssuer, now.Unix(), now.Unix()+45)
+			},
+		},
+		{
+			name:                   "expired",
+			requirePrincipalClaims: true,
+			reportStatus:           true,
+			makeHeader: func(repo tenant.RepoKey) string {
+				return buildHeader("edge-k1", edgePriv, string(repo.TenantID), string(repo.RepoID), DefaultEdgeClaimsIssuer, now.Unix()-70, now.Unix()-10)
+			},
+		},
+		{
+			name:                   "lifetime_over_60s",
+			requirePrincipalClaims: true,
+			reportStatus:           true,
+			makeHeader: func(repo tenant.RepoKey) string {
+				return buildHeader("edge-k1", edgePriv, string(repo.TenantID), string(repo.RepoID), DefaultEdgeClaimsIssuer, now.Unix(), now.Unix()+120)
+			},
+		},
+		{
+			name:                   "forged_header_without_report_status_returns_permission_denied",
+			requirePrincipalClaims: true,
+			reportStatus:           false,
+			makeHeader: func(repo tenant.RepoKey) string {
+				return buildHeader("edge-k1", roguePriv, string(repo.TenantID), string(repo.RepoID), DefaultEdgeClaimsIssuer, now.Unix(), now.Unix()+45)
+			},
+			wantRPCError: true,
+		},
+		{
+			name:                   "forged_header_rejected_even_when_claims_optional",
+			requirePrincipalClaims: false,
+			reportStatus:           true,
+			makeHeader: func(repo tenant.RepoKey) string {
+				return buildHeader("edge-k1", roguePriv, string(repo.TenantID), string(repo.RepoID), DefaultEdgeClaimsIssuer, now.Unix(), now.Unix()+45)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := setupMergeRefsFixture(t)
+			hooks := &recordingScopeHookEvaluator{}
+			committer := &countingCommitter{inner: &fakeMergeCommitter{metaStore: base.metaStore}}
+
+			nvmeCache, err := cache.New(cache.Config{Root: t.TempDir()})
+			if err != nil {
+				t.Fatalf("cache.New: %v", err)
+			}
+			mat, err := NewMaterializer(MaterializerConfig{
+				Meta:                    base.metaStore,
+				Packs:                   base.mat.packs,
+				Cache:                   nvmeCache,
+				GitExecutor:             gitexec.NewSubprocessExecutor(gitexec.Config{}),
+				Telemetry:               telemetry.NewNoopProvider(),
+				AuxIndexRefreshInterval: -1,
+			})
+			if err != nil {
+				t.Fatalf("NewMaterializer: %v", err)
+			}
+			t.Cleanup(mat.Close)
+
+			leaseStore := &contractLeaseStore{
+				lease: ddb.RegionalWriteLease{
+					Region:    "us-east-1",
+					Epoch:     1,
+					Mode:      lease.ModeActive,
+					HolderID:  "ctrl-test",
+					ExpiresAt: time.Now().UTC().Add(time.Minute),
+				},
+			}
+			refresher, err := NewLeaseRefresher(LeaseRefresherConfig{Store: leaseStore, Region: "us-east-1", Interval: time.Hour})
+			if err != nil {
+				t.Fatalf("NewLeaseRefresher: %v", err)
+			}
+			if err := refresher.RefreshOnce(context.Background()); err != nil {
+				t.Fatalf("RefreshOnce: %v", err)
+			}
+
+			handler, err := NewReceivePackHandler(ReceivePackConfig{
+				Materializer:            mat,
+				Cache:                   nvmeCache,
+				Packs:                   &fakeInitPackStore{fetcher: base.mat.packs.(*fakePackFetcher)},
+				Committer:               committer,
+				LeaseRefresher:          refresher,
+				HookEngine:              hooks,
+				PrincipalClaimsVerifier: claimsVerifier,
+				RequirePrincipalClaims:  tc.requirePrincipalClaims,
+				Region:                  "us-east-1",
+			})
+			if err != nil {
+				t.Fatalf("NewReceivePackHandler: %v", err)
+			}
+
+			var wire bytes.Buffer
+			cmdLine := base.cleanHeadOID + " " + ddb.ZeroOID + " refs/heads/feat-clean"
+			if tc.reportStatus {
+				cmdLine += "\x00report-status"
+			}
+			wire.Write(EncodePktLine([]byte(cmdLine + "\n")))
+			wire.Write(FlushPkt)
+
+			ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(HeaderStatelessRPC, "true"))
+			stream := &testReceiveStream{ctx: ctx, incoming: []*rpc.Frame{{Data: wire.Bytes(), EOF: true}}}
+			err = handler.HandleReceivePack(ctx, rpc.RequestMeta{
+				TenantID:              base.repoKey.TenantID,
+				RepoID:                base.repoKey.RepoID,
+				Operation:             rpc.OpReceivePack,
+				ActorID:               "agt_01JE",
+				PrincipalClaimsHeader: tc.makeHeader(base.repoKey),
+			}, stream)
+
+			if tc.wantRPCError {
+				if status.Code(err) != codes.PermissionDenied {
+					t.Fatalf("%s: HandleReceivePack err = %v, want PermissionDenied", tc.name, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("%s: HandleReceivePack unexpected error with report-status: %v", tc.name, err)
+				}
+				var out bytes.Buffer
+				for _, f := range stream.sent {
+					out.Write(f.Data)
+				}
+				wireOut := out.String()
+				if !strings.Contains(wireOut, "ng refs/heads/feat-clean invalid principal claims:") {
+					t.Fatalf("%s: expected ref rejection in wire output, got %q", tc.name, wireOut)
+				}
+			}
+
+			if call, invoked := hooks.lastCall(); invoked {
+				t.Fatalf("%s: hook must not be invoked on rejected claims, got %+v", tc.name, call)
+			}
+			if committer.commits.Load() != 0 {
+				t.Fatalf("%s: expected 0 commits on rejected claims, got %d", tc.name, committer.commits.Load())
+			}
+		})
+	}
+}
+
 func TestGitData_ScopedCoreTokenVerificationValkeyFree(t *testing.T) {
 	base := setupMergeRefsFixture(t)
 	authPriv, authKS := newEd25519KeySet(t, "auth-k1")
