@@ -8,14 +8,12 @@ import (
 	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -58,6 +56,7 @@ type JWKSKeySetConfig struct {
 	MinRefreshCooldown time.Duration
 	HTTPTimeout        time.Duration
 	HTTPClient         *http.Client
+	Verifiers          *VerifierRegistry
 	Logger             *slog.Logger
 }
 
@@ -69,6 +68,7 @@ type JWKSKeySet struct {
 	refreshInterval    time.Duration
 	minRefreshCooldown time.Duration
 	client             *http.Client
+	verifiers          *VerifierRegistry
 	logger             *slog.Logger
 
 	keys atomic.Pointer[map[string]JWK]
@@ -96,9 +96,14 @@ func NewJWKSKeySet(ctx context.Context, cfg JWKSKeySetConfig) (*JWKSKeySet, erro
 		}
 	}
 
+	verifiers := cfg.Verifiers
+	if verifiers == nil {
+		verifiers = DefaultVerifierRegistry()
+	}
+
 	staticKeys := make(map[string]JWK)
 	if len(cfg.StaticJWKS) > 0 {
-		parsed, err := ParseJWKS(cfg.StaticJWKS)
+		parsed, err := ParseJWKSWithRegistry(cfg.StaticJWKS, verifiers)
 		if err != nil {
 			return nil, err
 		}
@@ -114,6 +119,9 @@ func NewJWKSKeySet(ctx context.Context, cfg JWKSKeySetConfig) (*JWKSKeySet, erro
 		pub, alg, err := ParsePEMPublicKey(pemBytes)
 		if err != nil {
 			return nil, fmt.Errorf("edge: static pem key %q: %w", kid, err)
+		}
+		if _, ok := verifiers.Lookup(alg); !ok {
+			return nil, fmt.Errorf("edge: static pem key %q: %w: %q", kid, ErrUnsupportedAlgorithm, alg)
 		}
 		staticKeys[kid] = JWK{Kid: kid, Alg: alg, PublicKey: pub}
 	}
@@ -154,6 +162,7 @@ func NewJWKSKeySet(ctx context.Context, cfg JWKSKeySetConfig) (*JWKSKeySet, erro
 		refreshInterval:    refreshInterval,
 		minRefreshCooldown: cooldown,
 		client:             client,
+		verifiers:          verifiers,
 		logger:             logger,
 		cancel:             cancel,
 	}
@@ -250,7 +259,7 @@ func (ks *JWKSKeySet) fetchAndStoreLocked(ctx context.Context) error {
 		return errors.New("edge: jwks response exceeds max size")
 	}
 
-	remoteKeys, err := ParseJWKS(body)
+	remoteKeys, err := ParseJWKSWithRegistry(body, ks.verifiers)
 	if err != nil {
 		return err
 	}
@@ -300,24 +309,36 @@ func cloneJWKMap(src map[string]JWK) map[string]JWK {
 }
 
 type rawJWKS struct {
-	Keys []rawJWK `json:"keys"`
+	Keys []JWKDocument `json:"keys"`
 }
 
-type rawJWK struct {
+// JWKDocument represents a single RFC 7517 / RFC 9864 JSON Web Key entry,
+// including the RFC 9864 AKP "pub" field alongside classical OKP/EC/RSA parameters.
+type JWKDocument struct {
 	Kty string `json:"kty"`
-	Kid string `json:"kid"`
-	Use string `json:"use"`
-	Alg string `json:"alg"`
-	Crv string `json:"crv"`
-	X   string `json:"x"`
-	Y   string `json:"y"`
-	N   string `json:"n"`
-	E   string `json:"e"`
+	Kid string `json:"kid,omitempty"`
+	Use string `json:"use,omitempty"`
+	Alg string `json:"alg,omitempty"`
+	Crv string `json:"crv,omitempty"`
+	X   string `json:"x,omitempty"`
+	Y   string `json:"y,omitempty"`
+	N   string `json:"n,omitempty"`
+	E   string `json:"e,omitempty"`
+	Pub string `json:"pub,omitempty"`
 }
 
-// ParseJWKS parses an RFC 7517 JWKS JSON payload containing Ed25519 (OKP),
-// P-256 ECDSA (EC), and >=2048-bit RSA signature keys.
+// ParseJWKS parses an RFC 7517 / RFC 9864 JWKS JSON payload using DefaultVerifierRegistry.
 func ParseJWKS(data []byte) (map[string]JWK, error) {
+	return ParseJWKSWithRegistry(data, DefaultVerifierRegistry())
+}
+
+// ParseJWKSWithRegistry parses an RFC 7517 / RFC 9864 JWKS JSON payload,
+// dispatching each key to its alg-registered JWTVerifier in verifiers.
+func ParseJWKSWithRegistry(data []byte, verifiers *VerifierRegistry) (map[string]JWK, error) {
+	if verifiers == nil {
+		verifiers = DefaultVerifierRegistry()
+	}
+
 	var doc rawJWKS
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("edge: parse jwks json: %w", err)
@@ -335,10 +356,11 @@ func ParseJWKS(data []byte) (map[string]JWK, error) {
 		if kid == "" {
 			return nil, fmt.Errorf("edge: jwk[%d] missing kid", i)
 		}
-		jwk, err := parseRawJWK(rk)
+		jwk, err := parseJWKDocument(rk, verifiers)
 		if err != nil {
 			return nil, fmt.Errorf("edge: jwk[%d] (%s): %w", i, kid, err)
 		}
+		jwk.Kid = kid
 		out[kid] = jwk
 	}
 	if len(out) == 0 {
@@ -347,86 +369,46 @@ func ParseJWKS(data []byte) (map[string]JWK, error) {
 	return out, nil
 }
 
-func parseRawJWK(rk rawJWK) (JWK, error) {
+func parseJWKDocument(rk JWKDocument, verifiers *VerifierRegistry) (JWK, error) {
+	alg := strings.TrimSpace(rk.Alg)
+	if alg == "" {
+		var err error
+		alg, err = inferClassicalJWKAlg(rk)
+		if err != nil {
+			return JWK{}, err
+		}
+	}
+
+	verifier, ok := verifiers.Lookup(alg)
+	if !ok {
+		return JWK{}, fmt.Errorf("%w: %q", ErrUnsupportedAlgorithm, alg)
+	}
+
+	pub, err := verifier.ParseJWK(rk)
+	if err != nil {
+		return JWK{}, err
+	}
+	return JWK{Kid: rk.Kid, Alg: alg, PublicKey: pub}, nil
+}
+
+func inferClassicalJWKAlg(rk JWKDocument) (string, error) {
 	switch rk.Kty {
 	case "OKP":
 		if rk.Crv != "Ed25519" {
-			return JWK{}, fmt.Errorf("unsupported OKP curve %q", rk.Crv)
+			return "", fmt.Errorf("unsupported OKP curve %q", rk.Crv)
 		}
-		xBytes, err := base64.RawURLEncoding.DecodeString(rk.X)
-		if err != nil || len(xBytes) != ed25519.PublicKeySize {
-			return JWK{}, errors.New("invalid Ed25519 public key bytes")
-		}
-		alg := rk.Alg
-		if alg == "" {
-			alg = "EdDSA"
-		}
-		if alg != "EdDSA" {
-			return JWK{}, fmt.Errorf("incompatible alg %q for Ed25519", alg)
-		}
-		return JWK{Kid: rk.Kid, Alg: alg, PublicKey: ed25519.PublicKey(xBytes)}, nil
-
+		return "EdDSA", nil
 	case "EC":
 		if rk.Crv != "P-256" {
-			return JWK{}, fmt.Errorf("unsupported EC curve %q", rk.Crv)
+			return "", fmt.Errorf("unsupported EC curve %q", rk.Crv)
 		}
-		xBytes, err := base64.RawURLEncoding.DecodeString(rk.X)
-		if err != nil || len(xBytes) == 0 || len(xBytes) > 32 {
-			return JWK{}, errors.New("invalid EC x coordinate")
-		}
-		yBytes, err := base64.RawURLEncoding.DecodeString(rk.Y)
-		if err != nil || len(yBytes) == 0 || len(yBytes) > 32 {
-			return JWK{}, errors.New("invalid EC y coordinate")
-		}
-		var uncompressed [65]byte
-		uncompressed[0] = 0x04
-		copy(uncompressed[1+(32-len(xBytes)):33], xBytes)
-		copy(uncompressed[33+(32-len(yBytes)):65], yBytes)
-		pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), uncompressed[:])
-		if err != nil {
-			return JWK{}, fmt.Errorf("invalid P-256 public key: %w", err)
-		}
-		alg := rk.Alg
-		if alg == "" {
-			alg = "ES256"
-		}
-		if alg != "ES256" {
-			return JWK{}, fmt.Errorf("incompatible alg %q for P-256", alg)
-		}
-		return JWK{Kid: rk.Kid, Alg: alg, PublicKey: pub}, nil
-
+		return "ES256", nil
 	case "RSA":
-		nBytes, err := base64.RawURLEncoding.DecodeString(rk.N)
-		if err != nil || len(nBytes) == 0 {
-			return JWK{}, errors.New("invalid RSA modulus")
-		}
-		eBytes, err := base64.RawURLEncoding.DecodeString(rk.E)
-		if err != nil || len(eBytes) == 0 || len(eBytes) > 8 {
-			return JWK{}, errors.New("invalid RSA exponent")
-		}
-		n := new(big.Int).SetBytes(nBytes)
-		if n.BitLen() < minRSAModulusBits {
-			return JWK{}, fmt.Errorf("RSA key too small (%d bits < %d)", n.BitLen(), minRSAModulusBits)
-		}
-		eBig := new(big.Int).SetBytes(eBytes)
-		if !eBig.IsInt64() {
-			return JWK{}, errors.New("RSA exponent overflow")
-		}
-		e := int(eBig.Int64())
-		if e < 3 || e%2 == 0 {
-			return JWK{}, errors.New("invalid RSA public exponent")
-		}
-		alg := rk.Alg
-		if alg == "" {
-			alg = "RS256"
-		}
-		if alg != "RS256" {
-			return JWK{}, fmt.Errorf("incompatible alg %q for RSA", alg)
-		}
-		return JWK{Kid: rk.Kid, Alg: alg, PublicKey: &rsa.PublicKey{N: n, E: e}}, nil
-
+		return "RS256", nil
+	case "AKP":
+		return "", errors.New("AKP key requires explicit alg")
 	default:
-		return JWK{}, fmt.Errorf("unsupported kty %q", rk.Kty)
+		return "", fmt.Errorf("unsupported kty %q", rk.Kty)
 	}
 }
 
