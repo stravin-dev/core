@@ -1,3 +1,11 @@
+# [1.27.0](https://github.com/stravin-dev/core/compare/v1.26.0...v1.27.0) (2026-12-06)
+
+
+### Features
+
+* **hooks:** native Go RulesetEvaluator, PolicyData RAM cache & ConfigureRulesetPolicy Admin API ([#225](https://github.com/stravin-dev/core/issues/225)) ([348371d](https://github.com/stravin-dev/core/commit/348371d452c47287e1ab947ca6b3f354ac968a41))
+* **hooks:** native Go RulesetEvaluator, PolicyData RAM cache & ConfigureRulesetPolicy Admin API ([#225](https://github.com/stravin-dev/core/issues/225)) ([#234](https://github.com/stravin-dev/core/issues/234)) ([e06e505](https://github.com/stravin-dev/core/commit/e06e5054bae421657836749e16ff02abeab1950a))
+
 # [1.26.0](https://github.com/stravin-dev/core/compare/v1.25.0...v1.26.0) (2026-12-06)
 
 
