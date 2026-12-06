@@ -67,6 +67,8 @@ type HTTPHandler struct {
 	logger                   *slog.Logger
 	probes                   *health.Registry
 	packCache                *PackCacheCoordinator
+	claimsResolver           PrincipalClaimsResolver
+	claimsSigner             PrincipalClaimsSigner
 	maxDecompressedBodyBytes int64
 }
 
@@ -130,6 +132,13 @@ func (h *HTTPHandler) SetProbes(probes *health.Registry) {
 // organization Git paths.
 func (h *HTTPHandler) SetRouteResolver(r RouteResolver) {
 	h.routeResolver = r
+}
+
+// SetPrincipalClaims attaches an optional Valkey-backed PrincipalClaimsResolver
+// and workload PrincipalClaimsSigner for PushContext v3 claims propagation.
+func (h *HTTPHandler) SetPrincipalClaims(resolver PrincipalClaimsResolver, signer PrincipalClaimsSigner) {
+	h.claimsResolver = resolver
+	h.claimsSigner = signer
 }
 
 // SetMaxOrgDepth overrides the maximum organization segment depth allowed in
@@ -268,14 +277,35 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var claimsHeader string
+	if route.op == rpc.OpReceivePack && h.claimsResolver != nil && h.claimsSigner != nil {
+		claims, ok, claimsErr := h.claimsResolver.ResolvePrincipalClaims(ctx, route.repo.TenantID, principal.ActorID, route.repo.RepoID)
+		if claimsErr != nil {
+			h.metrics.RecordRequest(ctx, "http", route.metricOp, strconv.Itoa(http.StatusServiceUnavailable), "auth_unavailable", time.Since(start))
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if ok {
+			signed, signErr := h.claimsSigner.SignPrincipalClaims(route.repo.TenantID, route.repo.RepoID, claims)
+			if signErr != nil {
+				h.metrics.RecordRequest(ctx, "http", route.metricOp, strconv.Itoa(http.StatusInternalServerError), "claims_sign_error", time.Since(start))
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+				return
+			}
+			claimsHeader = signed
+		}
+	}
+
 	rpcMeta := rpc.RequestMeta{
-		TenantID:    route.repo.TenantID,
-		RepoID:      route.repo.RepoID,
-		Operation:   route.op,
-		TraceParent: telemetry.TraceparentFromContext(ctx),
-		GitProtocol: extractHTTPGitProtocol(r.Header.Values("Git-Protocol")),
-		CommitOID:   principal.CommitOID,
-		RefGlobs:    append([]string(nil), principal.RefGlobs...),
+		TenantID:              route.repo.TenantID,
+		RepoID:                route.repo.RepoID,
+		Operation:             route.op,
+		TraceParent:           telemetry.TraceparentFromContext(ctx),
+		GitProtocol:           extractHTTPGitProtocol(r.Header.Values("Git-Protocol")),
+		CommitOID:             principal.CommitOID,
+		RefGlobs:              append([]string(nil), principal.RefGlobs...),
+		ActorID:               principal.ActorID,
+		PrincipalClaimsHeader: claimsHeader,
 	}
 
 	sw := &smartHTTPStreamWriter{

@@ -110,7 +110,10 @@ func (s *GitDataServer) handleDeleteRef(ctx context.Context, repoKey tenant.Repo
 		},
 	}
 
-	actorID := rpc.ActorIDFromContext(ctx)
+	principalClaims, actorID, claimsErr := s.resolveScopedPrincipal(ctx, repoKey)
+	if claimsErr != nil {
+		return nil, claimsErr
+	}
 	if gateErr := validateGateRefWriteAuthorization(cmds, actorID); gateErr != nil {
 		return nil, status.Errorf(codes.PermissionDenied, "gitdata: %v", gateErr)
 	}
@@ -119,6 +122,7 @@ func (s *GitDataServer) handleDeleteRef(ctx context.Context, repoKey tenant.Repo
 		Repo:      repoKey,
 		Meta:      repoMeta,
 		ActorID:   actorID,
+		Principal: principalClaims,
 		Operation: wasm.OperationDeleteRef,
 		Updates:   cmds,
 	})

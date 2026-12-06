@@ -1,3 +1,16 @@
+# [1.25.0](https://github.com/stravin-dev/core/compare/v1.24.0...v1.25.0) (2026-12-06)
+
+
+### Bug Fixes
+
+* **hooks:** isolate signature memo by tenant, advance revEpochs, parse OpenPGP packets, add edge tests ([#226](https://github.com/stravin-dev/core/issues/226)) ([05cd40d](https://github.com/stravin-dev/core/commit/05cd40d7321bda74f9d7bfd8bbcbdd2d881c63ca))
+
+
+### Features
+
+* **hooks:** add Host ABI v3 capabilities, native content pass & GitData.ListChangedPaths ([#226](https://github.com/stravin-dev/core/issues/226)) ([f4c468c](https://github.com/stravin-dev/core/commit/f4c468c55cfe8b6e16630eeee58fc4e0aa5f45f6))
+* **hooks:** Host ABI v3 capabilities, native content pass & GitData.ListChangedPaths ([#231](https://github.com/stravin-dev/core/issues/231)) ([3c3574f](https://github.com/stravin-dev/core/commit/3c3574f2953515447420ae0904461971051d6317))
+
 # [1.24.0](https://github.com/stravin-dev/core/compare/v1.23.0...v1.24.0) (2026-12-06)
 
 

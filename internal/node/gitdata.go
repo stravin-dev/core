@@ -19,6 +19,7 @@ import (
 
 	"stravin.dev/core/internal/cache"
 	"stravin.dev/core/internal/gitexec"
+	"stravin.dev/core/internal/hooks/wasm"
 	"stravin.dev/core/internal/lease"
 	"stravin.dev/core/internal/pack"
 	"stravin.dev/core/internal/rpc"
@@ -69,37 +70,43 @@ type MetaUpdater interface {
 
 // GitDataServerConfig configures the GitData gRPC service on stravin-node.
 type GitDataServerConfig struct {
-	Materializer   *Materializer
-	GitDataExec    gitexec.GitDataExecutor
-	Cache          *cache.Cache
-	Packs          PackPutter
-	Committer      PushCommitter
-	MetaUpdater    MetaUpdater
-	LeaseRefresher *LeaseRefresher
-	HookEngine     HookEvaluator
-	Telemetry      *telemetry.Provider
-	Metrics        *Metrics
-	Logger         *slog.Logger
-	Region         string
-	BlobChunkSz    int
+	Materializer        *Materializer
+	GitDataExec         gitexec.GitDataExecutor
+	Cache               *cache.Cache
+	Packs               PackPutter
+	Committer           PushCommitter
+	MetaUpdater         MetaUpdater
+	LeaseRefresher      *LeaseRefresher
+	HookEngine          HookEvaluator
+	ScopedTokenVerifier PrincipalClaimsVerifier
+	MergeTokenVerifier  MergeTokenVerifier
+	ProtectedRefs       ProtectedRefChecker
+	Telemetry           *telemetry.Provider
+	Metrics             *Metrics
+	Logger              *slog.Logger
+	Region              string
+	BlobChunkSz         int
 }
 
 // GitDataServer implements rpc.GitDataHandler backed by the warm NVMe Materializer,
 // sandboxed git subprocesses, and the S3/DynamoDB pack + ref-CAS persistence path.
 type GitDataServer struct {
-	materializer   *Materializer
-	gitExec        gitexec.GitDataExecutor
-	cache          *cache.Cache
-	packs          PackPutter
-	committer      PushCommitter
-	metaUpdater    MetaUpdater
-	leaseRefresher *LeaseRefresher
-	hookEngine     HookEvaluator
-	region         lease.Region
-	tracer         trace.Tracer
-	metrics        *Metrics
-	logger         *slog.Logger
-	blobChunkSz    int
+	materializer        *Materializer
+	gitExec             gitexec.GitDataExecutor
+	cache               *cache.Cache
+	packs               PackPutter
+	committer           PushCommitter
+	metaUpdater         MetaUpdater
+	leaseRefresher      *LeaseRefresher
+	hookEngine          HookEvaluator
+	scopedTokenVerifier PrincipalClaimsVerifier
+	mergeTokenVerifier  MergeTokenVerifier
+	protectedRefs       ProtectedRefChecker
+	region              lease.Region
+	tracer              trace.Tracer
+	metrics             *Metrics
+	logger              *slog.Logger
+	blobChunkSz         int
 }
 
 var _ rpc.GitDataHandler = (*GitDataServer)(nil)
@@ -129,20 +136,42 @@ func NewGitDataServer(cfg GitDataServerConfig) (*GitDataServer, error) {
 		chunkSz = blobStreamChunkBytes
 	}
 	return &GitDataServer{
-		materializer:   cfg.Materializer,
-		gitExec:        cfg.GitDataExec,
-		cache:          cfg.Cache,
-		packs:          cfg.Packs,
-		committer:      cfg.Committer,
-		metaUpdater:    cfg.MetaUpdater,
-		leaseRefresher: cfg.LeaseRefresher,
-		hookEngine:     cfg.HookEngine,
-		region:         lease.Region(strings.TrimSpace(cfg.Region)),
-		tracer:         tp.Tracer("stravin-node"),
-		metrics:        metrics,
-		logger:         logger,
-		blobChunkSz:    chunkSz,
+		materializer:        cfg.Materializer,
+		gitExec:             cfg.GitDataExec,
+		cache:               cfg.Cache,
+		packs:               cfg.Packs,
+		committer:           cfg.Committer,
+		metaUpdater:         cfg.MetaUpdater,
+		leaseRefresher:      cfg.LeaseRefresher,
+		hookEngine:          cfg.HookEngine,
+		scopedTokenVerifier: cfg.ScopedTokenVerifier,
+		mergeTokenVerifier:  cfg.MergeTokenVerifier,
+		protectedRefs:       cfg.ProtectedRefs,
+		region:              lease.Region(strings.TrimSpace(cfg.Region)),
+		tracer:              tp.Tracer("stravin-node"),
+		metrics:             metrics,
+		logger:              logger,
+		blobChunkSz:         chunkSz,
 	}, nil
+}
+
+func (s *GitDataServer) resolveScopedPrincipal(ctx context.Context, repoKey tenant.RepoKey) (*wasm.PrincipalClaims, string, error) {
+	actorID := rpc.ActorIDFromContext(ctx)
+	scopedTok := rpc.ScopedTokenFromContext(ctx)
+	if scopedTok == "" {
+		return nil, actorID, nil
+	}
+	if s.scopedTokenVerifier == nil {
+		return nil, "", status.Error(codes.PermissionDenied, "gitdata: scoped principal token verifier not configured")
+	}
+	claims, err := s.scopedTokenVerifier.VerifyPrincipalClaims(ctx, scopedTok, repoKey)
+	if err != nil {
+		return nil, "", status.Errorf(codes.PermissionDenied, "gitdata: invalid scoped principal token: %v", err)
+	}
+	if claims != nil && claims.ActorID != "" {
+		actorID = claims.ActorID
+	}
+	return claims, actorID, nil
 }
 
 // GetDiff computes the diff between req.BaseOID (or head's first parent) and req.HeadOID.

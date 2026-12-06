@@ -70,7 +70,10 @@ func (s *GitDataServer) handleCreateCommitAndUpdateRef(
 		return nil, status.Error(codes.Unimplemented, "gitdata: CreateCommitAndUpdateRef write persistence is not configured")
 	}
 
-	actorID := rpc.ActorIDFromContext(ctx)
+	principalClaims, actorID, claimsErr := s.resolveScopedPrincipal(ctx, repoKey)
+	if claimsErr != nil {
+		return nil, claimsErr
+	}
 	if actorID == "" || actorID == ServiceActorReview {
 		return nil, status.Errorf(codes.PermissionDenied,
 			"gitdata: CreateCommitAndUpdateRef requires an end-user actor_id (%s is not permitted)", ServiceActorReview)
@@ -167,6 +170,7 @@ func (s *GitDataServer) handleCreateCommitAndUpdateRef(
 		Repo:      repoKey,
 		Meta:      repoMeta,
 		ActorID:   actorID,
+		Principal: principalClaims,
 		Operation: wasm.OperationWebCommit,
 		Updates:   cmds,
 	})

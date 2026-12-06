@@ -39,6 +39,10 @@ const (
 	// MaxReceiveCommandLineLen caps the maximum byte length (including the 4-byte
 	// hex length prefix) of a single git-receive-pack command pkt-line.
 	MaxReceiveCommandLineLen = 4096
+	// MaxPushOptions caps the number of Git push options (-o) accepted per receive-pack stream.
+	MaxPushOptions = 32
+	// MaxPushOptionLen caps the maximum byte length of a single Git push option value.
+	MaxPushOptionLen = 2048
 )
 
 var (
@@ -51,6 +55,12 @@ var (
 	ErrRefNameTooLong = errors.New("node: ref name exceeds max length")
 	// ErrReceiveCommandLineTooLong is returned when a receive command pkt-line exceeds MaxReceiveCommandLineLen bytes.
 	ErrReceiveCommandLineTooLong = errors.New("node: receive-pack command line exceeds max length")
+	// ErrTooManyPushOptions is returned when a receive-pack stream exceeds MaxPushOptions.
+	ErrTooManyPushOptions = errors.New("node: too many push options")
+	// ErrPushOptionTooLong is returned when a single push option exceeds MaxPushOptionLen bytes.
+	ErrPushOptionTooLong = errors.New("node: push option exceeds max length")
+	// ErrInvalidPushOption is returned when a push option contains forbidden control bytes.
+	ErrInvalidPushOption = errors.New("node: invalid push option")
 )
 
 // EncodePktLine encodes payload as a single Git pkt-line with a 4-hex-digit
@@ -197,6 +207,7 @@ func receivePackCapabilities(agent string, objFormat ddb.ObjectFormat) string {
 		"side-band-64k",
 		"ofs-delta",
 		"atomic",
+		"push-options",
 	}
 	if objFormat == ddb.ObjectFormatSHA256 {
 		caps = append(caps, "object-format=sha256")
@@ -328,6 +339,52 @@ func ParseReceiveCommands(r io.Reader) ([]ddb.RefUpdate, map[string]bool, error)
 			OldOID:  oldOID,
 			NewOID:  newOID,
 		})
+	}
+}
+
+// ParsePushOptions reads Git receive-pack push-options pkt-lines up to the
+// terminating flush-pkt ("0000") when the client negotiated the "push-options"
+// capability (Git pack-protocol.txt). It enforces MaxPushOptions and MaxPushOptionLen.
+func ParsePushOptions(r io.Reader) ([]string, error) {
+	var (
+		opts []string
+		lenB [4]byte
+	)
+
+	for {
+		if _, err := io.ReadFull(r, lenB[:]); err != nil {
+			return nil, fmt.Errorf("read push-option pkt-line length: %w", err)
+		}
+		pktLen, err := strconv.ParseInt(string(lenB[:]), 16, 32)
+		if err != nil {
+			return nil, fmt.Errorf("invalid push-option pkt-line length %q: %w", string(lenB[:]), err)
+		}
+		if pktLen == 0 {
+			return opts, nil
+		}
+		if len(opts) >= MaxPushOptions {
+			return nil, fmt.Errorf("%w: exceeds max %d", ErrTooManyPushOptions, MaxPushOptions)
+		}
+		if pktLen < 4 || pktLen > maxPktLineLen {
+			return nil, fmt.Errorf("push-option pkt-line length %d out of range", pktLen)
+		}
+		payloadLen := int(pktLen - 4)
+		if payloadLen > MaxPushOptionLen+1 { // allow trailing '\n'
+			return nil, fmt.Errorf("%w: length %d exceeds max %d", ErrPushOptionTooLong, payloadLen, MaxPushOptionLen)
+		}
+
+		payload := make([]byte, payloadLen)
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return nil, fmt.Errorf("read push-option pkt-line payload: %w", err)
+		}
+		opt := strings.TrimSuffix(string(payload), "\n")
+		if len(opt) > MaxPushOptionLen {
+			return nil, fmt.Errorf("%w: length %d exceeds max %d", ErrPushOptionTooLong, len(opt), MaxPushOptionLen)
+		}
+		if strings.ContainsRune(opt, '\x00') {
+			return nil, fmt.Errorf("%w: contains NUL byte", ErrInvalidPushOption)
+		}
+		opts = append(opts, opt)
 	}
 }
 

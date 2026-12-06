@@ -165,11 +165,13 @@ type SSHServer struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	mu       sync.Mutex
-	listener net.Listener
-	conns    map[net.Conn]struct{}
-	closed   bool
-	wg       sync.WaitGroup
+	mu             sync.Mutex
+	listener       net.Listener
+	conns          map[net.Conn]struct{}
+	closed         bool
+	wg             sync.WaitGroup
+	claimsResolver PrincipalClaimsResolver
+	claimsSigner   PrincipalClaimsSigner
 }
 
 // NewSSHServer constructs an SSHServer backed by one or more hostKeys and the provided collaborators.
@@ -273,6 +275,13 @@ func (s *SSHServer) SetRouteResolver(r RouteResolver) {
 // SetSSHRepoAuthorizer attaches an explicit SSHRepoAuthorizer for per-repository RBAC checks.
 func (s *SSHServer) SetSSHRepoAuthorizer(a SSHRepoAuthorizer) {
 	s.sshAuthorizer = a
+}
+
+// SetPrincipalClaims attaches an optional Valkey-backed PrincipalClaimsResolver
+// and workload PrincipalClaimsSigner for PushContext v3 claims propagation.
+func (s *SSHServer) SetPrincipalClaims(resolver PrincipalClaimsResolver, signer PrincipalClaimsSigner) {
+	s.claimsResolver = resolver
+	s.claimsSigner = signer
 }
 
 // SetMaxOrgDepth overrides the maximum organization segment depth allowed in
@@ -610,14 +619,35 @@ func (s *SSHServer) executeGitCommand(connCtx context.Context, principal Princip
 		return 1
 	}
 
+	var claimsHeader string
+	if op == rpc.OpReceivePack && s.claimsResolver != nil && s.claimsSigner != nil {
+		claims, ok, claimsErr := s.claimsResolver.ResolvePrincipalClaims(ctx, repoKey.TenantID, principal.ActorID, repoKey.RepoID)
+		if claimsErr != nil {
+			s.metrics.RecordRequest(ctx, "ssh", metricOp, "error", "auth_unavailable", time.Since(start))
+			_, _ = io.WriteString(ch.Stderr(), "fatal: authentication service unavailable\n")
+			return 1
+		}
+		if ok {
+			signed, signErr := s.claimsSigner.SignPrincipalClaims(repoKey.TenantID, repoKey.RepoID, claims)
+			if signErr != nil {
+				s.metrics.RecordRequest(ctx, "ssh", metricOp, "error", "claims_sign_error", time.Since(start))
+				_, _ = io.WriteString(ch.Stderr(), "fatal: internal authentication error\n")
+				return 1
+			}
+			claimsHeader = signed
+		}
+	}
+
 	rpcMeta := rpc.RequestMeta{
-		TenantID:    repoKey.TenantID,
-		RepoID:      repoKey.RepoID,
-		Operation:   op,
-		TraceParent: telemetry.TraceparentFromContext(ctx),
-		GitProtocol: gitProtocol,
-		CommitOID:   principal.CommitOID,
-		RefGlobs:    append([]string(nil), principal.RefGlobs...),
+		TenantID:              repoKey.TenantID,
+		RepoID:                repoKey.RepoID,
+		Operation:             op,
+		TraceParent:           telemetry.TraceparentFromContext(ctx),
+		GitProtocol:           gitProtocol,
+		CommitOID:             principal.CommitOID,
+		RefGlobs:              append([]string(nil), principal.RefGlobs...),
+		ActorID:               principal.ActorID,
+		PrincipalClaimsHeader: claimsHeader,
 	}
 
 	stdin := NewByteLimitingReader(ctx, ch, s.limiter, repoKey.TenantID)

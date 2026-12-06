@@ -36,6 +36,10 @@ const (
 
 	// RefHistoryTTL is the automatic DynamoDB TTL retention window for Ref History outbox items.
 	RefHistoryTTL = 7 * 24 * time.Hour
+
+	// MergeTokenJTITTLGrace is added to a Gate Merge Token's exp timestamp when setting
+	// DynamoDB TTL on single-use JTI# replay-guard items (ADR-0007 §0.2: exp + 60s).
+	MergeTokenJTITTLGrace = 60 * time.Second
 )
 
 // ObjectFormat identifies the Git object hash format of a repository ("sha1" or "sha256").
@@ -305,6 +309,18 @@ func StreamCheckpointKey(shardID string) (Key, error) {
 		return Key{}, err
 	}
 	return Key{PK: "STREAMS#CHECKPOINT", SK: "SHARD#" + shardID}, nil
+}
+
+// MergeTokenJTIKey returns PK=T#{tenant}#JTI#{jti}, SK=JTI for atomic single-use
+// Gate Merge Token replay protection inside TransactWriteItems (ADR-0007 §0.2).
+func MergeTokenJTIKey(tenantID tenant.TenantID, jti string) (Key, error) {
+	if err := tenantID.Validate(); err != nil {
+		return Key{}, err
+	}
+	if err := validateNonEmpty("jti", jti); err != nil {
+		return Key{}, err
+	}
+	return Key{PK: fmt.Sprintf("T#%s#JTI#%s", tenantID, jti), SK: "JTI"}, nil
 }
 
 // ValidateOID verifies that oid is a 40-character (SHA-1) or 64-character (SHA-256)

@@ -109,6 +109,20 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 		return nil, err
 	}
 
+	// ADR-0007 §0.1/§0.2: on an active PR-protected target, MergeRefs without a Gate
+	// Merge Token fails fast with MERGE_TOKEN_REQUIRED before spawning git merge.
+	var targetProtected bool
+	if s.protectedRefs != nil {
+		var protErr error
+		targetProtected, protErr = s.protectedRefs.IsProtectedRef(ctx, repoKey, repoMeta, norm.baseRef)
+		if protErr != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "gitdata: MERGE_TOKEN_REQUIRED: check protected ref %s: %v", norm.baseRef, protErr)
+		}
+		if targetProtected && strings.TrimSpace(req.MergeToken) == "" {
+			return nil, status.Errorf(codes.PermissionDenied, "gitdata: MERGE_TOKEN_REQUIRED: protected ref %s requires a valid Gate Merge Token", norm.baseRef)
+		}
+	}
+
 	mergeRes, err := s.gitExec.ExecMergeRefs(ctx, gitexec.MergeRefsRequest{
 		Repo:          repoKey,
 		RepoDir:       syncRes.Handle.Path(),
@@ -153,7 +167,33 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 		})
 	}
 
-	actorID := rpc.ActorIDFromContext(ctx)
+	var gateAuth *wasm.GateAuthorization
+	if token := strings.TrimSpace(req.MergeToken); token != "" {
+		if s.mergeTokenVerifier == nil {
+			return nil, status.Error(codes.PermissionDenied, "gitdata: MERGE_TOKEN_INVALID: merge token verifier not configured")
+		}
+		verified, verifyErr := s.mergeTokenVerifier.VerifyMergeToken(ctx, token, repoKey, cmds)
+		if verifyErr != nil {
+			return nil, status.Errorf(codes.PermissionDenied, "gitdata: MERGE_TOKEN_INVALID: %v", verifyErr)
+		}
+		gateAuth = verified
+	}
+	if targetProtected && (gateAuth == nil || !gateAuth.Verified || gateAuth.TargetRef != norm.baseRef) {
+		return nil, status.Errorf(codes.PermissionDenied, "gitdata: MERGE_TOKEN_REQUIRED: protected ref %s requires a valid Gate Merge Token", norm.baseRef)
+	}
+
+	var (
+		principalClaims *wasm.PrincipalClaims
+		actorID         = rpc.ActorIDFromContext(ctx)
+	)
+	// Valid Gate Merge Token skips principal-claims resolution (ADR-0007 §0.2 step 6).
+	if gateAuth == nil || !gateAuth.Verified {
+		var claimsErr error
+		principalClaims, actorID, claimsErr = s.resolveScopedPrincipal(ctx, repoKey)
+		if claimsErr != nil {
+			return nil, claimsErr
+		}
+	}
 	if gateErr := validateGateRefWriteAuthorization(cmds, actorID); gateErr != nil {
 		return nil, status.Errorf(codes.PermissionDenied, "gitdata: %v", gateErr)
 	}
@@ -175,11 +215,13 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 
 	if len(cmds) > 0 {
 		pushCtx := buildWasmPushContextWithOptions(pushContextOptions{
-			Repo:      repoKey,
-			Meta:      repoMeta,
-			ActorID:   actorID,
-			Operation: wasm.OperationMergeRefs,
-			Updates:   cmds,
+			Repo:              repoKey,
+			Meta:              repoMeta,
+			ActorID:           actorID,
+			Principal:         principalClaims,
+			Operation:         wasm.OperationMergeRefs,
+			GateAuthorization: gateAuth,
+			Updates:           cmds,
 		})
 		var reader wasm.ObjectReader
 		if packReader != nil {
@@ -200,6 +242,11 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 			}
 		}
 
+		var decisionID string
+		if gateAuth != nil && gateAuth.Verified {
+			decisionID = gateAuth.DecisionID
+		}
+
 		if _, err := s.committer.CommitPush(ctx, ddb.CommitPushInput{
 			Repo:           repoKey,
 			RefShards:      repoMeta.RefShards,
@@ -207,10 +254,15 @@ func (s *GitDataServer) handleMergeRefs(ctx context.Context, repoKey tenant.Repo
 			Epoch:          commitEpoch,
 			OriginRegion:   originRegion,
 			TraceParent:    telemetry.TraceparentFromContext(ctx),
+			DecisionID:     decisionID,
 			ObjectFormat:   objFormat,
 			Updates:        cmds,
 			Pack:           packUpload,
+			MergeTokenJTI:  mergeTokenJTIFromAuth(gateAuth),
 		}); err != nil {
+			if errors.Is(err, ddb.ErrMergeTokenReplayed) {
+				return nil, status.Error(codes.PermissionDenied, "gitdata: MERGE_TOKEN_INVALID: merge token jti already used")
+			}
 			if errors.Is(err, ddb.ErrRefCASConflict) {
 				return nil, status.Errorf(codes.FailedPrecondition, "gitdata: ref CAS conflict while merging %s into %s", norm.headRef, norm.baseRef)
 			}
