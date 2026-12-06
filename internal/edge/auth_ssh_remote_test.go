@@ -490,7 +490,7 @@ func TestSSHServer_DynamicSSHAuthAndRBAC_EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadOrGenerateHostKey: %v", err)
 	}
-	sshSrv, err := NewSSHServer(hostKey, composedAuth, nil, resolver, NewRendezvousRouter([]string{peerAddr}), proxy, nil, slog.Default())
+	sshSrv, err := NewSSHServer([]ssh.Signer{hostKey}, composedAuth, nil, resolver, NewRendezvousRouter([]string{peerAddr}), proxy, nil, slog.Default())
 	if err != nil {
 		t.Fatalf("NewSSHServer: %v", err)
 	}

@@ -197,7 +197,7 @@ func newInMemoryStackWithOptions(t *testing.T, bundleResolver node.BundleURIReso
 	}
 	httpSrv := httptest.NewServer(httpHandler)
 
-	sshSrv, err := edge.NewSSHServer(hostKey, auth, nil, resolver, router, proxy, nil, nil)
+	sshSrv, err := edge.NewSSHServer([]ssh.Signer{hostKey}, auth, nil, resolver, router, proxy, nil, nil)
 	if err != nil {
 		t.Fatalf("NewSSHServer: %v", err)
 	}

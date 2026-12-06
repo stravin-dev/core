@@ -19,6 +19,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"golang.org/x/crypto/ssh"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -235,7 +236,7 @@ func newTestEdgeEnv(t *testing.T, limCfg LimiterConfig) *testEdgeEnv {
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
-	sshServer, err := NewSSHServer(hostKey, auth, limiter, resolver, router, proxy, metrics, nil)
+	sshServer, err := NewSSHServer([]ssh.Signer{hostKey}, auth, limiter, resolver, router, proxy, metrics, nil)
 	if err != nil {
 		t.Fatalf("NewSSHServer: %v", err)
 	}

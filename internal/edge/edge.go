@@ -30,7 +30,8 @@ type ServerConfig struct {
 	ShutdownTimeout          time.Duration
 	DrainDelay               time.Duration
 	Probes                   *health.Registry
-	HostKey                  ssh.Signer
+	HostKey                  ssh.Signer   // Single SSH host key (convenience default; combined with HostKeys if both set).
+	HostKeys                 []ssh.Signer // Multiple SSH host keys served simultaneously (e.g. classical Ed25519 + PQC).
 	Authenticator            Authenticator
 	SSHRepoAuthorizer        SSHRepoAuthorizer
 	Limiter                  Limiter
@@ -88,7 +89,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	httpHandler.SetPackCache(cfg.PackCache)
 	httpHandler.SetRouteResolver(cfg.RouteResolver)
 	httpHandler.SetMaxOrgDepth(cfg.MaxOrgDepth)
-	sshServer, err := NewSSHServer(cfg.HostKey, cfg.Authenticator, cfg.Limiter, cfg.Resolver, cfg.Router, cfg.Proxy, metrics, cfg.Logger)
+	sshServer, err := NewSSHServer(resolveHostKeys(cfg.HostKey, cfg.HostKeys), cfg.Authenticator, cfg.Limiter, cfg.Resolver, cfg.Router, cfg.Proxy, metrics, cfg.Logger)
 	if err != nil {
 		return nil, err
 	}
@@ -205,4 +206,14 @@ func (s *Server) Run(ctx context.Context) error {
 		return runErr
 	}
 	return errors.Join(shutdownErrs...)
+}
+
+func resolveHostKeys(single ssh.Signer, many []ssh.Signer) []ssh.Signer {
+	if single == nil {
+		return many
+	}
+	out := make([]ssh.Signer, 0, 1+len(many))
+	out = append(out, single)
+	out = append(out, many...)
+	return out
 }

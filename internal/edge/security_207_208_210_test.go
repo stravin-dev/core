@@ -94,7 +94,7 @@ func TestSSHServer_PreservesPrincipalRestrictionsAndEnforcesAuthorizeRepoOperati
 	if err != nil {
 		t.Fatalf("LoadOrGenerateHostKey: %v", err)
 	}
-	sshSrv, err := NewSSHServer(hostKey, auth, nil, env.sshServer.resolver, env.sshServer.router, env.sshServer.proxy, env.sshServer.metrics, nil)
+	sshSrv, err := NewSSHServer([]ssh.Signer{hostKey}, auth, nil, env.sshServer.resolver, env.sshServer.router, env.sshServer.proxy, env.sshServer.metrics, nil)
 	if err != nil {
 		t.Fatalf("NewSSHServer: %v", err)
 	}
