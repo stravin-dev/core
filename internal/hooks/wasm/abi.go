@@ -308,6 +308,8 @@ type wirePushContext struct {
 	OrgID             string             `json:"org_id,omitempty"`
 	AncestorOrgIDs    []string           `json:"ancestor_org_ids,omitempty"`
 	ActorID           string             `json:"actor_id,omitempty"`
+	Principal         *PrincipalClaims   `json:"principal,omitempty"`
+	PushOptions       []string           `json:"push_options,omitempty"`
 	Operation         string             `json:"operation,omitempty"`
 	ObjectFormat      string             `json:"object_format,omitempty"`
 	GateAuthorization *GateAuthorization `json:"gate_authorization,omitempty"`
@@ -445,12 +447,19 @@ func hostGetPushContext(ctx context.Context, mod api.Module, outPtr, outCap uint
 		return abiErrBudgetExceeded
 	}
 
+	actorID := st.pushCtx.ActorID
+	principal := st.pushCtx.Principal.Clone()
+	if actorID == "" && principal != nil {
+		actorID = principal.ActorID
+	}
 	wire := wirePushContext{
 		TenantID:          st.pushCtx.TenantID,
 		RepoID:            st.pushCtx.RepoID,
 		OrgID:             st.pushCtx.EffectiveDirectOrgID(),
 		AncestorOrgIDs:    st.pushCtx.EffectiveAncestorOrgIDs(),
-		ActorID:           st.pushCtx.ActorID,
+		ActorID:           actorID,
+		Principal:         principal,
+		PushOptions:       append([]string(nil), st.pushCtx.PushOptions...),
 		Operation:         st.pushCtx.Operation,
 		ObjectFormat:      st.pushCtx.EffectiveObjectFormat(),
 		GateAuthorization: st.pushCtx.GateAuthorization,

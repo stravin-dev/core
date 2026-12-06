@@ -48,34 +48,38 @@ type HookEvaluator interface {
 
 // ReceivePackConfig configures the concrete stravin-node git-receive-pack WriteHandler.
 type ReceivePackConfig struct {
-	Materializer   *Materializer
-	Cache          *cache.Cache
-	Packs          PackPutter
-	Committer      PushCommitter
-	LeaseRefresher *LeaseRefresher
-	HookEngine     HookEvaluator
-	ThinCompleter  pack.ThinPackCompleter
-	PackLimits     pack.Limits
-	Region         lease.Region
-	Telemetry      *telemetry.Provider
-	Metrics        *Metrics
-	Logger         *slog.Logger
+	Materializer            *Materializer
+	Cache                   *cache.Cache
+	Packs                   PackPutter
+	Committer               PushCommitter
+	LeaseRefresher          *LeaseRefresher
+	HookEngine              HookEvaluator
+	PrincipalClaimsVerifier PrincipalClaimsVerifier
+	RequirePrincipalClaims  bool
+	ThinCompleter           pack.ThinPackCompleter
+	PackLimits              pack.Limits
+	Region                  lease.Region
+	Telemetry               *telemetry.Provider
+	Metrics                 *Metrics
+	Logger                  *slog.Logger
 }
 
 // ReceivePackHandler implements WriteHandler for stravin-node's git-receive-pack write path.
 type ReceivePackHandler struct {
-	materializer   *Materializer
-	cache          *cache.Cache
-	packs          PackPutter
-	committer      PushCommitter
-	leaseRefresher *LeaseRefresher
-	hookEngine     HookEvaluator
-	thinCompleter  pack.ThinPackCompleter
-	packLimits     pack.Limits
-	region         lease.Region
-	tracer         trace.Tracer
-	metrics        *Metrics
-	logger         *slog.Logger
+	materializer            *Materializer
+	cache                   *cache.Cache
+	packs                   PackPutter
+	committer               PushCommitter
+	leaseRefresher          *LeaseRefresher
+	hookEngine              HookEvaluator
+	principalClaimsVerifier PrincipalClaimsVerifier
+	requirePrincipalClaims  bool
+	thinCompleter           pack.ThinPackCompleter
+	packLimits              pack.Limits
+	region                  lease.Region
+	tracer                  trace.Tracer
+	metrics                 *Metrics
+	logger                  *slog.Logger
 }
 
 var _ WriteHandler = (*ReceivePackHandler)(nil)
@@ -114,18 +118,20 @@ func NewReceivePackHandler(cfg ReceivePackConfig) (*ReceivePackHandler, error) {
 		logger = slog.Default()
 	}
 	return &ReceivePackHandler{
-		materializer:   cfg.Materializer,
-		cache:          cfg.Cache,
-		packs:          cfg.Packs,
-		committer:      cfg.Committer,
-		leaseRefresher: cfg.LeaseRefresher,
-		hookEngine:     cfg.HookEngine,
-		thinCompleter:  completer,
-		packLimits:     limits,
-		region:         cfg.Region,
-		tracer:         tp.Tracer("stravin-node"),
-		metrics:        cfg.Metrics,
-		logger:         logger,
+		materializer:            cfg.Materializer,
+		cache:                   cfg.Cache,
+		packs:                   cfg.Packs,
+		committer:               cfg.Committer,
+		leaseRefresher:          cfg.LeaseRefresher,
+		hookEngine:              cfg.HookEngine,
+		principalClaimsVerifier: cfg.PrincipalClaimsVerifier,
+		requirePrincipalClaims:  cfg.RequirePrincipalClaims,
+		thinCompleter:           completer,
+		packLimits:              limits,
+		region:                  cfg.Region,
+		tracer:                  tp.Tracer("stravin-node"),
+		metrics:                 cfg.Metrics,
+		logger:                  logger,
 	}, nil
 }
 
@@ -165,6 +171,41 @@ func (h *ReceivePackHandler) HandleReceivePack(ctx context.Context, meta rpc.Req
 	useSideBand := caps["side-band-64k"]
 	reportStatus := caps["report-status"] || useSideBand
 
+	var pushOptions []string
+	if caps["push-options"] {
+		pushOptions, err = ParsePushOptions(br)
+		if err != nil {
+			if reportStatus {
+				reason := fmt.Sprintf("invalid push-options: %v", err)
+				return h.sendAllRejected(stream, reportStatus, useSideBand, "unpack ok", cmds, reason, []string{"remote: " + reason + "\n"})
+			}
+			return status.Errorf(codes.InvalidArgument, "node: parse push-options: %v", err)
+		}
+	}
+
+	var principalClaims *wasm.PrincipalClaims
+	actorID := meta.ActorID
+	if meta.PrincipalClaimsHeader != "" || h.requirePrincipalClaims {
+		if h.principalClaimsVerifier == nil {
+			return status.Error(codes.PermissionDenied, "node: principal claims verifier not configured")
+		}
+		if meta.PrincipalClaimsHeader == "" {
+			return status.Error(codes.PermissionDenied, "node: missing verified x-stravin-principal-claims header")
+		}
+		verifiedClaims, claimsErr := h.principalClaimsVerifier.VerifyPrincipalClaims(ctx, meta.PrincipalClaimsHeader, repo)
+		if claimsErr != nil {
+			if reportStatus {
+				reason := fmt.Sprintf("invalid principal claims: %v", claimsErr)
+				return h.sendAllRejected(stream, reportStatus, useSideBand, "unpack ok", cmds, reason, []string{"remote: " + reason + "\n"})
+			}
+			return status.Errorf(codes.PermissionDenied, "node: invalid principal claims: %v", claimsErr)
+		}
+		principalClaims = verifiedClaims
+		if verifiedClaims != nil && verifiedClaims.ActorID != "" {
+			actorID = verifiedClaims.ActorID
+		}
+	}
+
 	// 0. Enforce JWT ref_globs restriction before touching storage or pack ingestion.
 	if len(meta.RefGlobs) > 0 {
 		disallowed, globErr := findDisallowedRefUpdates(cmds, meta.RefGlobs)
@@ -192,7 +233,7 @@ func (h *ReceivePackHandler) HandleReceivePack(ctx context.Context, meta rpc.Req
 	}
 
 	// 0b. Restrict refs/stravin/gate/* speculative ref writes exclusively to svc:stravin-gate.
-	if gateErr := validateGateRefWriteAuthorization(cmds, meta.ActorID); gateErr != nil {
+	if gateErr := validateGateRefWriteAuthorization(cmds, actorID); gateErr != nil {
 		if !reportStatus {
 			return status.Errorf(codes.PermissionDenied, "node: %v", gateErr)
 		}
@@ -314,7 +355,9 @@ func (h *ReceivePackHandler) HandleReceivePack(ctx context.Context, meta rpc.Req
 	overlapRes := coord.Execute(ctx, pushOverlapRequest{
 		Repo:          repo,
 		Meta:          repoMeta,
-		ActorID:       meta.ActorID,
+		ActorID:       actorID,
+		Principal:     principalClaims,
+		PushOptions:   pushOptions,
 		Updates:       cmds,
 		NeedsPack:     needsPack,
 		PackSHA256:    packSHA256,
@@ -624,6 +667,8 @@ type pushOverlapRequest struct {
 	Repo          tenant.RepoKey
 	Meta          ddb.RepoMeta
 	ActorID       string
+	Principal     *wasm.PrincipalClaims
+	PushOptions   []string
 	Updates       []ddb.RefUpdate
 	NeedsPack     bool
 	PackSHA256    string
@@ -693,11 +738,13 @@ func (c *pushOverlapCoordinator) Execute(ctx context.Context, req pushOverlapReq
 			defer hookSpan.End()
 
 			pushCtx := buildWasmPushContextWithOptions(pushContextOptions{
-				Repo:      req.Repo,
-				Meta:      req.Meta,
-				ActorID:   req.ActorID,
-				Operation: wasm.OperationReceivePack,
-				Updates:   req.Updates,
+				Repo:        req.Repo,
+				Meta:        req.Meta,
+				ActorID:     req.ActorID,
+				Principal:   req.Principal,
+				PushOptions: req.PushOptions,
+				Operation:   wasm.OperationReceivePack,
+				Updates:     req.Updates,
 			})
 			var reader wasm.ObjectReader
 			if req.PackReader != nil {

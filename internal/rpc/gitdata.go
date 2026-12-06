@@ -280,6 +280,7 @@ type MergeRefsRequest struct {
 	AuthorEmail        string `json:"author_email,omitempty"`
 	CommitMessage      string `json:"commit_message,omitempty"`
 	DeleteSourceBranch bool   `json:"delete_source_branch,omitempty"`
+	MergeToken         string `json:"merge_token,omitempty"`
 }
 
 // MergeRefsResponse returns the resulting merge commit OID and ref metadata.
@@ -382,6 +383,26 @@ func ActorIDFromContext(ctx context.Context) string {
 		return ""
 	}
 	return strings.TrimSpace(firstValue(md, HeaderActorID))
+}
+
+// ScopedTokenFromContext returns the Auth-signed <=60s scoped Core token from
+// x-stravin-scoped-token (or a Bearer compact JWS in authorization if present).
+func ScopedTokenFromContext(ctx context.Context) string {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return ""
+	}
+	if tok := strings.TrimSpace(firstValue(md, HeaderScopedToken)); tok != "" {
+		return tok
+	}
+	authz := strings.TrimSpace(firstValue(md, HeaderAuthorization))
+	if len(authz) > 7 && strings.EqualFold(authz[:7], "bearer ") {
+		candidate := strings.TrimSpace(authz[7:])
+		if strings.Count(candidate, ".") == 2 {
+			return candidate
+		}
+	}
+	return ""
 }
 
 // InjectGitDataMetadata validates tenantID and repoID and attaches routing headers

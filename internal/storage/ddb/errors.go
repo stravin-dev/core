@@ -21,7 +21,10 @@ var (
 	ErrInvalidInput        = errors.New("ddb: invalid input")
 	ErrInvalidOID          = errors.New("ddb: invalid git object id")
 	ErrInvalidShardCount   = errors.New("ddb: shard count out of range")
+	ErrMergeTokenReplayed  = errors.New("ddb: merge token jti already used")
 )
+
+const jtiRefIndexMarker = "\x00jti"
 
 // RefConflictError reports one or more references that failed CAS validation
 // inside an atomic CommitPush transaction.
@@ -55,6 +58,7 @@ func classifyTransactionError(err error, refIndex map[int]string) error {
 
 	var conflictingRefs []string
 	var hasConditionalCheckFailed bool
+	var hasMergeTokenReplay bool
 	var hasTransactionConflict bool
 
 	for idx, reason := range tce.CancellationReasons {
@@ -65,13 +69,20 @@ func classifyTransactionError(err error, refIndex map[int]string) error {
 		case "ConditionalCheckFailed":
 			hasConditionalCheckFailed = true
 			if refName, ok := refIndex[idx]; ok {
-				conflictingRefs = append(conflictingRefs, refName)
+				if refName == jtiRefIndexMarker {
+					hasMergeTokenReplay = true
+				} else {
+					conflictingRefs = append(conflictingRefs, refName)
+				}
 			}
 		case "TransactionConflict":
 			hasTransactionConflict = true
 		}
 	}
 
+	if hasMergeTokenReplay {
+		return fmt.Errorf("%w: %w", ErrMergeTokenReplayed, err)
+	}
 	if hasConditionalCheckFailed {
 		return &RefConflictError{
 			ConflictingRefs: conflictingRefs,

@@ -27,12 +27,14 @@ const (
 	// CodecName is the registered gRPC codec name for Frame wire messages.
 	CodecName = "stravin-gitwire"
 
-	HeaderTenantID    = "x-stravin-tenant-id"
-	HeaderRepoID      = "x-stravin-repo-id"
-	HeaderOperation   = "x-stravin-operation"
-	HeaderTraceParent = "traceparent"
-	HeaderCommitOID   = "x-stravin-commit-oid"
-	HeaderRefGlob     = "x-stravin-ref-glob"
+	HeaderTenantID        = "x-stravin-tenant-id"
+	HeaderRepoID          = "x-stravin-repo-id"
+	HeaderOperation       = "x-stravin-operation"
+	HeaderTraceParent     = "traceparent"
+	HeaderCommitOID       = "x-stravin-commit-oid"
+	HeaderRefGlob         = "x-stravin-ref-glob"
+	HeaderPrincipalClaims = "x-stravin-principal-claims"
+	HeaderScopedToken     = "x-stravin-scoped-token" //nolint:gosec // gRPC metadata header name, not a secret
 )
 
 // Operation identifies the Git wire service being streamed.
@@ -55,14 +57,15 @@ func (op Operation) Validate() error {
 
 // RequestMeta carries the mandatory routing, isolation, and tracing headers for a stream.
 type RequestMeta struct {
-	TenantID    tenant.TenantID
-	RepoID      tenant.RepoID
-	Operation   Operation
-	TraceParent string
-	GitProtocol string
-	CommitOID   string
-	RefGlobs    []string
-	ActorID     string
+	TenantID              tenant.TenantID
+	RepoID                tenant.RepoID
+	Operation             Operation
+	TraceParent           string
+	GitProtocol           string
+	CommitOID             string
+	RefGlobs              []string
+	ActorID               string
+	PrincipalClaimsHeader string
 }
 
 // Validate checks that TenantID, RepoID, Operation, and optional TraceParent/GitProtocol/CommitOID/RefGlobs are well-formed.
@@ -95,6 +98,9 @@ func (m RequestMeta) Validate() error {
 	}
 	if m.ActorID != "" && strings.ContainsAny(m.ActorID, "\r\n\x00") {
 		return errors.New("rpc: invalid actor_id header")
+	}
+	if m.PrincipalClaimsHeader != "" && strings.ContainsAny(m.PrincipalClaimsHeader, "\r\n\x00") {
+		return errors.New("rpc: invalid principal_claims header")
 	}
 	return nil
 }
@@ -156,6 +162,11 @@ func InjectMetadata(ctx context.Context, meta RequestMeta) (context.Context, err
 	} else {
 		md.Delete(HeaderActorID)
 	}
+	if meta.PrincipalClaimsHeader != "" {
+		md.Set(HeaderPrincipalClaims, meta.PrincipalClaimsHeader)
+	} else {
+		md.Delete(HeaderPrincipalClaims)
+	}
 	return metadata.NewOutgoingContext(ctx, md), nil
 }
 
@@ -170,14 +181,15 @@ func ExtractMetadata(ctx context.Context) (RequestMeta, error) {
 		refGlobs = append([]string(nil), vals...)
 	}
 	meta := RequestMeta{
-		TenantID:    tenant.TenantID(firstValue(md, HeaderTenantID)),
-		RepoID:      tenant.RepoID(firstValue(md, HeaderRepoID)),
-		Operation:   Operation(firstValue(md, HeaderOperation)),
-		TraceParent: firstValue(md, HeaderTraceParent),
-		GitProtocol: firstValue(md, HeaderGitProtocol),
-		CommitOID:   firstValue(md, HeaderCommitOID),
-		RefGlobs:    refGlobs,
-		ActorID:     firstValue(md, HeaderActorID),
+		TenantID:              tenant.TenantID(firstValue(md, HeaderTenantID)),
+		RepoID:                tenant.RepoID(firstValue(md, HeaderRepoID)),
+		Operation:             Operation(firstValue(md, HeaderOperation)),
+		TraceParent:           firstValue(md, HeaderTraceParent),
+		GitProtocol:           firstValue(md, HeaderGitProtocol),
+		CommitOID:             firstValue(md, HeaderCommitOID),
+		RefGlobs:              refGlobs,
+		ActorID:               firstValue(md, HeaderActorID),
+		PrincipalClaimsHeader: firstValue(md, HeaderPrincipalClaims),
 	}
 	if err := meta.Validate(); err != nil {
 		return RequestMeta{}, status.Error(codes.InvalidArgument, err.Error())

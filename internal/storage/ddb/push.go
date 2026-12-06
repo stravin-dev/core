@@ -67,6 +67,15 @@ type PackUpload struct {
 	OriginRegion lease.Region
 }
 
+// MergeTokenJTI specifies a single-use Gate Merge Token JTI guard written
+// atomically inside the same TransactWriteItems as the ref CAS (ADR-0007 §0.2).
+type MergeTokenJTI struct {
+	JTI        string
+	DecisionID string
+	TargetRef  string
+	ExpiresAt  time.Time
+}
+
 // CommitPushInput specifies an atomic Ref-CAS + Ref History + optional Manifest transaction.
 type CommitPushInput struct {
 	Repo           tenant.RepoKey
@@ -75,9 +84,11 @@ type CommitPushInput struct {
 	Epoch          lease.Epoch
 	OriginRegion   lease.Region
 	TraceParent    string
+	DecisionID     string
 	ObjectFormat   ObjectFormat
 	Updates        []RefUpdate
 	Pack           *PackUpload
+	MergeTokenJTI  *MergeTokenJTI
 }
 
 // CommitPushResult returns metadata generated during an atomic push commit.
@@ -104,8 +115,12 @@ func BuildPushTransaction(in CommitPushInput, ulid string, now time.Time, tableN
 		packID = in.Pack.PackID
 	}
 
-	items := make([]types.TransactWriteItem, 0, len(in.Updates)*2+2)
-	refIndex := make(map[int]string, len(in.Updates))
+	extraItems := 2
+	if in.MergeTokenJTI != nil {
+		extraItems++
+	}
+	items := make([]types.TransactWriteItem, 0, len(in.Updates)*2+extraItems)
+	refIndex := make(map[int]string, len(in.Updates)+1)
 
 	for _, u := range in.Updates {
 		rsKey, err := RefStateKey(in.Repo, u.RefName, in.RefShards)
@@ -196,6 +211,9 @@ func BuildPushTransaction(in CommitPushInput, ulid string, now time.Time, tableN
 		if in.TraceParent != "" {
 			rhItem["traceparent"] = attrS(in.TraceParent)
 		}
+		if in.DecisionID != "" {
+			rhItem["decision_id"] = attrS(in.DecisionID)
+		}
 		items = append(items, types.TransactWriteItem{
 			Put: &types.Put{
 				TableName: aws.String(tableName),
@@ -248,6 +266,37 @@ func BuildPushTransaction(in CommitPushInput, ulid string, now time.Time, tableN
 			},
 		},
 	})
+
+	if in.MergeTokenJTI != nil {
+		jtiKey, err := MergeTokenJTIKey(in.Repo.TenantID, in.MergeTokenJTI.JTI)
+		if err != nil {
+			return nil, nil, err
+		}
+		jtiTTL := in.MergeTokenJTI.ExpiresAt.UTC().Add(MergeTokenJTITTLGrace).Unix()
+		jtiItem := map[string]types.AttributeValue{
+			AttrPK:        attrS(jtiKey.PK),
+			AttrSK:        attrS(jtiKey.SK),
+			"tenant_id":   attrS(string(in.Repo.TenantID)),
+			"repo_id":     attrS(string(in.Repo.RepoID)),
+			"jti":         attrS(in.MergeTokenJTI.JTI),
+			"ttl":         attrNInt64(jtiTTL),
+			"consumed_at": attrS(nowStr),
+		}
+		if in.MergeTokenJTI.DecisionID != "" {
+			jtiItem["decision_id"] = attrS(in.MergeTokenJTI.DecisionID)
+		}
+		if in.MergeTokenJTI.TargetRef != "" {
+			jtiItem["target_ref"] = attrS(in.MergeTokenJTI.TargetRef)
+		}
+		refIndex[len(items)] = jtiRefIndexMarker
+		items = append(items, types.TransactWriteItem{
+			Put: &types.Put{
+				TableName:           aws.String(tableName),
+				Item:                jtiItem,
+				ConditionExpression: aws.String("attribute_not_exists(PK)"),
+			},
+		})
+	}
 
 	return items, refIndex, nil
 }
@@ -324,6 +373,14 @@ func validateCommitPushInput(in CommitPushInput, ulid, tableName string) error {
 		}
 		if in.Pack.SizeBytes < 0 {
 			return fmt.Errorf("%w: negative pack size %d", ErrInvalidInput, in.Pack.SizeBytes)
+		}
+	}
+	if in.MergeTokenJTI != nil {
+		if err := validateNonEmpty("merge_token_jti", in.MergeTokenJTI.JTI); err != nil {
+			return err
+		}
+		if in.MergeTokenJTI.ExpiresAt.IsZero() {
+			return fmt.Errorf("%w: merge_token_jti expires_at is required", ErrInvalidInput)
 		}
 	}
 	return nil
