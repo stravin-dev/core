@@ -2361,3 +2361,97 @@ func TestMaterializer_SkipsImmediatePruneOnFetchWithinReconcileInterval(t *testi
 		t.Fatalf("expected both pack1 (unpruned until interval) and pack2 cached, got %v", c.CachedPackIDs(rk))
 	}
 }
+
+type blockingInitBareExecutor struct {
+	*gitexec.SubprocessExecutor
+	inInitOnce sync.Once
+	inInit     chan struct{}
+	release    chan struct{}
+}
+
+func (b *blockingInitBareExecutor) ExecInitBare(ctx context.Context, req gitexec.InitBareRequest) error {
+	b.inInitOnce.Do(func() {
+		close(b.inInit)
+		<-b.release
+	})
+	return b.SubprocessExecutor.ExecInitBare(ctx, req)
+}
+
+func TestMaterializer_ConcurrentSyncAndInstallPackDoNotRaceReftableInit(t *testing.T) {
+	ctx := context.Background()
+	rk, _ := tenant.NewRepoKey("acme", "reftable-init-race")
+	c, err := cache.New(cache.Config{Root: t.TempDir()})
+	if err != nil {
+		t.Fatalf("cache.New: %v", err)
+	}
+	metaStore := newFakeMetadataStore()
+	packStore := newFakePackFetcher()
+	pack1 := strings.Repeat("a", 64)
+	pack2 := strings.Repeat("b", 64)
+	metaStore.PutMeta(ddb.RepoMeta{
+		Repo: rk, HomeRegion: "us-east-1", FailoverEpoch: 1, RefShards: 1, ManifestShards: 1, WriteState: lease.ModeActive,
+	})
+	metaStore.AddManifest(rk, 0, ddb.PackManifest{
+		Repo: rk, ULID: "01ARZ3NDEKTSV4RRFFQ69G5F10", PackID: pack1, Status: ddb.PackStatusActive, OriginRegion: "us-east-1",
+	})
+	packStore.Put(pack1, []byte("PACK-1"), []byte("IDX-1"))
+
+	execSpy := &blockingInitBareExecutor{
+		SubprocessExecutor: gitexec.NewSubprocessExecutor(gitexec.Config{}),
+		inInit:             make(chan struct{}),
+		release:            make(chan struct{}),
+	}
+	mat, err := NewMaterializer(MaterializerConfig{
+		Meta:                   metaStore,
+		Packs:                  packStore,
+		Cache:                  c,
+		GitExecutor:            execSpy,
+		PruneReconcileInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewMaterializer: %v", err)
+	}
+	t.Cleanup(mat.Close)
+
+	errCh := make(chan error, 2)
+	go func() {
+		res, syncErr := mat.SyncAndPin(ctx, rk)
+		if syncErr == nil {
+			res.Handle.Release()
+		}
+		errCh <- syncErr
+	}()
+
+	// Wait until goroutine 1 has removed legacy metadata and is about to run `git init --bare --ref-format=reftable`.
+	<-execSpy.inInit
+
+	// Concurrently start a second SyncAndPin and a direct InstallPack (as in receive-pack / MergeRefs).
+	go func() {
+		res, syncErr := mat.SyncAndPin(ctx, rk)
+		if syncErr == nil {
+			res.Handle.Release()
+		}
+		errCh <- syncErr
+	}()
+	if err := c.InstallPack(rk, pack2, []byte("PACK-2"), []byte("IDX-2")); err != nil {
+		close(execSpy.release)
+		t.Fatalf("concurrent InstallPack: %v", err)
+	}
+	// Give goroutine 2 time to enter Materialize before releasing ExecInitBare.
+	time.Sleep(25 * time.Millisecond)
+	close(execSpy.release)
+
+	for i := 0; i < 2; i++ {
+		if syncErr := <-errCh; syncErr != nil {
+			t.Fatalf("concurrent SyncAndPin[%d] failed: %v", i, syncErr)
+		}
+	}
+
+	repoPath, err := c.RepoPath(rk)
+	if err != nil {
+		t.Fatalf("RepoPath: %v", err)
+	}
+	if !isReftableBareRepoWithFormat(repoPath, ddb.ObjectFormatSHA1) {
+		t.Fatalf("expected reftable bare repo at %s after concurrent init", repoPath)
+	}
+}

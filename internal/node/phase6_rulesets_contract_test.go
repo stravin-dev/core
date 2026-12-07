@@ -670,9 +670,16 @@ func TestPhase6_Benchmark2b_100Commits100Rules200kRepo(t *testing.T) {
 		durations[0], durations[1] = durations[1], durations[0]
 	}
 	median := durations[1]
-	t.Logf("ADR-0007 §8.2 Benchmark 2b (100 commits x 100 rules on 200k-file repo via native RulesetEvaluator): median=%v samples=%v (budget < 50ms)", median, durations)
-	if median >= 50*time.Millisecond {
-		t.Fatalf("Benchmark 2b median took %v, exceeds ADR-0007 §8.2 budget (< 50 ms)", median)
+	budget := 50 * time.Millisecond
+	if raceDetectorEnabled {
+		// The Go race detector adds ~10x instrumentation overhead (amplified under
+		// Docker Compose CI contention); enforce the strict < 50ms ADR-0007 §8.2 budget
+		// on non-race builds and keep a 250ms regression ceiling under -race.
+		budget = 250 * time.Millisecond
+	}
+	t.Logf("ADR-0007 §8.2 Benchmark 2b (100 commits x 100 rules on 200k-file repo via native RulesetEvaluator): median=%v samples=%v (budget < %v, race=%t)", median, durations, budget, raceDetectorEnabled)
+	if median >= budget {
+		t.Fatalf("Benchmark 2b median took %v, exceeds ADR-0007 §8.2 budget (< %v, race=%t)", median, budget, raceDetectorEnabled)
 	}
 }
 
