@@ -1,3 +1,28 @@
+# [1.30.0](https://github.com/stravin-dev/core/compare/v1.29.0...v1.30.0) (2026-12-07)
+
+
+### Bug Fixes
+
+* **cache,node:** serialize bare repo layout init to prevent reftable git init race ([c8948d7](https://github.com/stravin-dev/core/commit/c8948d7d6a5a78b0bd2e27a677110932fdfdd27b))
+* **cache,node:** serialize bare repo layout init to prevent reftable git init race ([#240](https://github.com/stravin-dev/core/issues/240)) ([df678dd](https://github.com/stravin-dev/core/commit/df678ddb3de7446c0eaae3c8a6639b1bdfa4826d))
+* **hooks/wasm:** align HTTPSigningKeyResolver with stravin-auth wire contract ([a87cd25](https://github.com/stravin-dev/core/commit/a87cd25087c2904deba388feb1dbf6df7e7fcddd))
+* **rulesets:** pass req.AncestorOrgIDs to recordFailureOrBypass in evaluatePushRuleset ([1bb343b](https://github.com/stravin-dev/core/commit/1bb343b2ef015aed529bbcb0731b1a814a62c7cf))
+* **rulesets:** pass req.AncestorOrgIDs to recordFailureOrBypass in evaluatePushRuleset ([#239](https://github.com/stravin-dev/core/issues/239)) ([ae29c13](https://github.com/stravin-dev/core/commit/ae29c135e54722482541ef0bbbdb2a735dc0520e))
+* **rulesets:** wire SignatureVerifier in daemon and fail closed on nil ObjectReader ([#230](https://github.com/stravin-dev/core/issues/230)) ([513f397](https://github.com/stravin-dev/core/commit/513f397ea09741ce38c7278cc5d3a4a77908d5e9))
+
+
+### Features
+
+* **rulesets:** Core push bypass enforcement (-o bypass-reason=, pull_request_only block & exempt attribution) ([#229](https://github.com/stravin-dev/core/issues/229)) ([#238](https://github.com/stravin-dev/core/issues/238)) ([10811b2](https://github.com/stravin-dev/core/commit/10811b2f6cf666df6af71049a1efd9b26fd7b81e))
+* **rulesets:** Core Tag, Push content, A4 metadata/signature rules & P6.1 benchmarks ([#230](https://github.com/stravin-dev/core/issues/230)) ([#237](https://github.com/stravin-dev/core/issues/237)) ([27a79f7](https://github.com/stravin-dev/core/commit/27a79f7faf5754649578405d85a49031450de28c))
+* **rulesets:** Core Tag, Push content, A4 metadata/signature rules & P6.1 contract tests ([#230](https://github.com/stravin-dev/core/issues/230)) ([7393da5](https://github.com/stravin-dev/core/commit/7393da5487e2e9a813ebf9b80c7743ecf04ab67b))
+* **rulesets:** enforce push bypass scope, reason validation & exempt attribution ([#229](https://github.com/stravin-dev/core/issues/229)) ([2f40f74](https://github.com/stravin-dev/core/commit/2f40f745f00a773657894aa7f15909506fad1c10))
+
+
+### Performance Improvements
+
+* **pack:** zero-alloc tree scan in WalkNewObjects for Benchmark 2b ([#230](https://github.com/stravin-dev/core/issues/230)) ([de80d39](https://github.com/stravin-dev/core/commit/de80d3995a9dee2316638ae3cda6158662cd13aa))
+
 # [1.29.0](https://github.com/stravin-dev/core/compare/v1.28.0...v1.29.0) (2026-12-06)
 
 
