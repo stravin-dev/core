@@ -195,9 +195,6 @@ func (c *Cache) Materialize(ctx context.Context, repo tenant.RepoKey, syncFn fun
 	}
 
 	// Ensure entry exists and pin it during materialization so concurrent Evict cannot delete it.
-	if err := initBareRepoLayout(repoPath); err != nil {
-		return nil, err
-	}
 	c.mu.Lock()
 	entry := c.getOrCreateEntryLocked(repo, repoPath)
 	pinGen := c.acquirePinLocked(entry)
@@ -205,6 +202,12 @@ func (c *Cache) Materialize(ctx context.Context, repo tenant.RepoKey, syncFn fun
 	c.mu.Unlock()
 
 	err = c.flights.Do(ctx, repo, func(flightCtx context.Context) error {
+		// Serialize bare-repo layout initialization inside the per-repo flight so
+		// concurrent Materialize callers cannot recreate legacy files-backend
+		// HEAD/config/refs while an active flight is running `git init --bare --ref-format=reftable`.
+		if err := initBareRepoLayout(repoPath); err != nil {
+			return err
+		}
 		if syncFn == nil {
 			return nil
 		}
@@ -250,7 +253,7 @@ func (c *Cache) InstallPack(repo tenant.RepoKey, packID string, packBytes, idxBy
 	if err := validatePackID(packID); err != nil {
 		return err
 	}
-	if err := initBareRepoLayout(repoPath); err != nil {
+	if err := ensurePackDir(repoPath); err != nil {
 		return err
 	}
 
@@ -483,7 +486,7 @@ func (c *Cache) AdvanceWatermark(repo tenant.RepoKey, shard int, ulid string) bo
 	c.mu.Lock()
 	entry, ok := c.repos[repo]
 	if !ok {
-		if err := initBareRepoLayout(repoPath); err != nil {
+		if err := ensurePackDir(repoPath); err != nil {
 			c.mu.Unlock()
 			return false
 		}
@@ -881,14 +884,18 @@ func (c *Cache) recoverRepo(key tenant.RepoKey, repoPath string) {
 	}
 }
 
+func ensurePackDir(repoPath string) error {
+	if err := os.MkdirAll(filepath.Join(repoPath, "objects", "pack"), dirPerm); err != nil {
+		return fmt.Errorf("create bare repo dir objects/pack: %w", err)
+	}
+	return nil
+}
+
 func initBareRepoLayout(repoPath string) error {
 	// If the bare repository is already initialized with Git's reftable backend,
 	// refs/heads is a regular stub file (not a directory); only ensure objects/pack.
 	if _, err := os.Stat(filepath.Join(repoPath, "reftable", "tables.list")); err == nil {
-		if err := os.MkdirAll(filepath.Join(repoPath, "objects", "pack"), dirPerm); err != nil {
-			return fmt.Errorf("create bare repo dir objects/pack: %w", err)
-		}
-		return nil
+		return ensurePackDir(repoPath)
 	}
 	for _, rel := range []string{"objects/pack", "refs/heads", "refs/tags"} {
 		if err := os.MkdirAll(filepath.Join(repoPath, rel), dirPerm); err != nil {

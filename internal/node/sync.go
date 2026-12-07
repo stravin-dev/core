@@ -947,7 +947,10 @@ func (m *Materializer) ensureReftableBareRepo(ctx context.Context, repo tenant.R
 	// Remove disposable legacy files-backend metadata so `git init --bare --ref-format=reftable`
 	// initializes cleanly without touching objects/ or .stravin-watermarks.json.
 	for _, rel := range []string{"HEAD", "config", "refs", "packed-refs", "reftable"} {
-		_ = os.RemoveAll(filepath.Join(repoPath, rel))
+		if err := os.RemoveAll(filepath.Join(repoPath, rel)); err != nil {
+			m.deleteRefState(repo)
+			return false, fmt.Errorf("remove legacy bare repo metadata %s: %w", rel, err)
+		}
 	}
 
 	defaultBranch := strings.TrimSpace(meta.DefaultBranch)
