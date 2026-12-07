@@ -269,35 +269,143 @@ func TestSignatureVerifierBatchAndOverCapDegradation(t *testing.T) {
 }
 
 func TestHTTPSigningKeyResolverClient(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		revoked = make(map[string]bool)
+	)
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("ssh.NewSignerFromKey: %v", err)
+	}
+	sshFP := ssh.FingerprintSHA256(signer.PublicKey())
+	sshPub := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/v1/auth/signing-keys/resolve" {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
-		var req map[string]string
+		tenantID := strings.TrimSpace(r.Header.Get("X-Stravin-Tenant-ID"))
+		if tenantID == "" {
+			http.Error(w, "missing X-Stravin-Tenant-ID", http.StatusBadRequest)
+			return
+		}
+		var req map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
+		if _, hasLegacy := req["key_fingerprint"]; hasLegacy {
+			http.Error(w, "legacy key_fingerprint not accepted", http.StatusBadRequest)
+			return
+		}
+		fp, _ := req["fingerprint"].(string)
+		if strings.TrimSpace(fp) == "" {
+			http.Error(w, "fingerprint is required", http.StatusBadRequest)
+			return
+		}
+
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(SigningKey{
-			TenantID:       req["tenant_id"],
-			KeyFingerprint: req["key_fingerprint"],
-			KeyType:        req["key_type"],
-			PublicKey:      "ssh-ed25519 test-key",
-			PrincipalID:    "usr_bob",
-		})
+		mu.Lock()
+		isRevoked := revoked[fp]
+		mu.Unlock()
+
+		switch {
+		case tenantID == "acme" && fp == sshFP && !isRevoked:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{
+					{
+						"id":                  "gpgk_ignore",
+						"kind":                "gpg",
+						"principal_id":        "usr_other",
+						"fingerprint":         fp,
+						"public_key_material": "-----BEGIN PGP PUBLIC KEY BLOCK-----\nother\n-----END PGP PUBLIC KEY BLOCK-----",
+						"key_rev_epoch":       1,
+					},
+					{
+						"id":                  "sshk_1",
+						"kind":                "ssh",
+						"principal_id":        "usr_bob",
+						"fingerprint":         fp,
+						"public_key_material": sshPub,
+						"key_rev_epoch":       3,
+					},
+				},
+			})
+		case tenantID == "acme" && fp == "SHA256:revoked-flag-fp":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{
+					{
+						"id":                  "sshk_rev",
+						"kind":                "ssh",
+						"principal_id":        "usr_bob",
+						"fingerprint":         fp,
+						"public_key_material": sshPub,
+						"key_rev_epoch":       5,
+						"revoked":             true,
+					},
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []any{},
+			})
+		}
 	}))
 	defer srv.Close()
 
 	client := NewHTTPSigningKeyResolver(srv.URL, srv.Client())
-	key, err := client.ResolveSigningKey(context.Background(), "acme", "SHA256:test-fp", "ssh")
-	if err != nil {
-		t.Fatalf("ResolveSigningKey error = %v", err)
-	}
-	if key.PrincipalID != "usr_bob" || key.TenantID != "acme" || key.KeyFingerprint != "SHA256:test-fp" {
-		t.Fatalf("unexpected key: %+v", key)
-	}
+
+	t.Run("valid_ssh_key", func(t *testing.T) {
+		key, err := client.ResolveSigningKey(context.Background(), "acme", sshFP, "ssh")
+		if err != nil {
+			t.Fatalf("ResolveSigningKey error = %v", err)
+		}
+		if key.PrincipalID != "usr_bob" || key.TenantID != "acme" || key.KeyFingerprint != sshFP ||
+			key.KeyType != "ssh" || key.PublicKey != sshPub || key.RevEpoch != 3 || key.Revoked {
+			t.Fatalf("unexpected key: %+v", key)
+		}
+	})
+
+	t.Run("not_found_empty_keys", func(t *testing.T) {
+		_, err := client.ResolveSigningKey(context.Background(), "acme", "SHA256:unknown-fp", "ssh")
+		if !errors.Is(err, ErrSigningKeyNotFound) {
+			t.Fatalf("ResolveSigningKey(unknown) err = %v, want ErrSigningKeyNotFound", err)
+		}
+	})
+
+	t.Run("revoked_flag_and_revocation_event", func(t *testing.T) {
+		revKey, err := client.ResolveSigningKey(context.Background(), "acme", "SHA256:revoked-flag-fp", "ssh")
+		if err != nil {
+			t.Fatalf("ResolveSigningKey(revoked) err = %v", err)
+		}
+		if !revKey.Revoked || revKey.RevEpoch != 5 {
+			t.Fatalf("unexpected revoked key: %+v", revKey)
+		}
+
+		verifier := NewSignatureVerifier(SignatureVerifierConfig{Resolver: client})
+		rawCommit := buildSignedSSHCommit(t, signer, makeSampleCommitPayload("signed via http resolver"))
+		commitOID := strings.Repeat("c", 40)
+
+		res1 := verifier.VerifyCommit(context.Background(), "acme", commitOID, rawCommit)
+		if res1.Status != SignatureVerified || res1.PrincipalID != "usr_bob" {
+			t.Fatalf("VerifyCommit before revocation = %+v, want VERIFIED by usr_bob", res1)
+		}
+
+		mu.Lock()
+		revoked[sshFP] = true
+		mu.Unlock()
+		verifier.HandleRevocationEvent(EventSSHSigningKeyRevoked, "acme", sshFP)
+
+		res2 := verifier.VerifyCommit(context.Background(), "acme", commitOID, rawCommit)
+		if res2.Status != SignatureUnverified {
+			t.Fatalf("VerifyCommit after revocation = %+v, want UNVERIFIED", res2)
+		}
+	})
 }
 
 func TestSignatureVerifierGPGRevocationEvent(t *testing.T) {

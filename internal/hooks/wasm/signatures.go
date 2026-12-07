@@ -36,6 +36,7 @@ const (
 	defaultSigningKeyCacheSize = 4096
 	defaultVerifiedMemoSize    = 16384
 	maxResolveResponseBytes    = 64 << 10
+	tenantHeaderName           = "X-Stravin-Tenant-ID"
 )
 
 // ErrSigningKeyNotFound is returned by SigningKeyResolver when no registered key matches.
@@ -97,18 +98,29 @@ func NewHTTPSigningKeyResolver(baseURL string, client *http.Client) *HTTPSigning
 	}
 }
 
-type resolveSigningKeyRequest struct {
-	TenantID       string `json:"tenant_id"`
-	KeyFingerprint string `json:"key_fingerprint"`
-	KeyType        string `json:"key_type"`
+type resolveSigningKeysRequest struct {
+	Fingerprint string `json:"fingerprint"`
+}
+
+type resolvedSigningKeyWire struct {
+	ID                string `json:"id"`
+	Kind              string `json:"kind"` // "gpg" | "ssh"
+	PrincipalID       string `json:"principal_id"`
+	Fingerprint       string `json:"fingerprint"`
+	GPGKeyID          string `json:"gpg_key_id,omitempty"`
+	PublicKeyMaterial string `json:"public_key_material"`
+	KeyRevEpoch       int64  `json:"key_rev_epoch"`
+	Revoked           bool   `json:"revoked,omitempty"`
+}
+
+type resolveSigningKeysResponse struct {
+	Keys []resolvedSigningKeyWire `json:"keys"`
 }
 
 // ResolveSigningKey queries stravin-auth POST /v1/auth/signing-keys/resolve.
 func (r *HTTPSigningKeyResolver) ResolveSigningKey(ctx context.Context, tenantID, keyFingerprint, keyType string) (SigningKey, error) {
-	body, err := json.Marshal(resolveSigningKeyRequest{
-		TenantID:       tenantID,
-		KeyFingerprint: keyFingerprint,
-		KeyType:        keyType,
+	body, err := json.Marshal(resolveSigningKeysRequest{
+		Fingerprint: keyFingerprint,
 	})
 	if err != nil {
 		return SigningKey{}, err
@@ -118,6 +130,7 @@ func (r *HTTPSigningKeyResolver) ResolveSigningKey(ctx context.Context, tenantID
 		return SigningKey{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(tenantHeaderName, strings.TrimSpace(tenantID))
 
 	resp, err := r.client.Do(req)
 	if err != nil {
@@ -131,11 +144,38 @@ func (r *HTTPSigningKeyResolver) ResolveSigningKey(ctx context.Context, tenantID
 	if resp.StatusCode != http.StatusOK {
 		return SigningKey{}, fmt.Errorf("hooks/wasm: signing-keys resolve returned status %d", resp.StatusCode)
 	}
-	var key SigningKey
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResolveResponseBytes)).Decode(&key); err != nil {
+	var resolved resolveSigningKeysResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResolveResponseBytes)).Decode(&resolved); err != nil {
 		return SigningKey{}, fmt.Errorf("hooks/wasm: decode signing key response: %w", err)
 	}
-	return key, nil
+	wantType := strings.TrimSpace(keyType)
+	for _, k := range resolved.Keys {
+		if wantType != "" && !strings.EqualFold(strings.TrimSpace(k.Kind), wantType) {
+			continue
+		}
+		fp := strings.TrimSpace(k.Fingerprint)
+		if fp == "" {
+			fp = keyFingerprint
+		}
+		kind := strings.ToLower(strings.TrimSpace(k.Kind))
+		if kind == "" {
+			kind = strings.ToLower(wantType)
+		}
+		var revEpoch uint64
+		if k.KeyRevEpoch > 0 {
+			revEpoch = uint64(k.KeyRevEpoch)
+		}
+		return SigningKey{
+			TenantID:       strings.TrimSpace(tenantID),
+			KeyFingerprint: fp,
+			KeyType:        kind,
+			PublicKey:      k.PublicKeyMaterial,
+			PrincipalID:    k.PrincipalID,
+			Revoked:        k.Revoked,
+			RevEpoch:       revEpoch,
+		}, nil
+	}
+	return SigningKey{}, ErrSigningKeyNotFound
 }
 
 // RawCommitData pairs a commit OID with its raw Git commit object bytes for batch verification.

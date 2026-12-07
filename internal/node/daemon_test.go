@@ -382,31 +382,52 @@ func TestDaemon_SignatureVerifierWiringAndRequiredSignatures(t *testing.T) {
 	fp := ssh.FingerprintSHA256(signer.PublicKey())
 	pubKey := string(ssh.MarshalAuthorizedKey(signer.PublicKey()))
 
+	var (
+		authMu     sync.Mutex
+		keyRevoked bool
+	)
 	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/v1/auth/signing-keys/resolve" {
 			http.NotFound(w, r)
 			return
 		}
+		tenantID := strings.TrimSpace(r.Header.Get("X-Stravin-Tenant-ID"))
+		if tenantID == "" {
+			http.Error(w, "missing X-Stravin-Tenant-ID", http.StatusBadRequest)
+			return
+		}
 		var req struct {
-			TenantID       string `json:"tenant_id"`
-			KeyFingerprint string `json:"key_fingerprint"`
-			KeyType        string `json:"key_type"`
+			Fingerprint string `json:"fingerprint"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if req.TenantID != "acme" || req.KeyFingerprint != fp || req.KeyType != "ssh" {
-			http.NotFound(w, r)
+		if strings.TrimSpace(req.Fingerprint) == "" {
+			http.Error(w, "fingerprint is required", http.StatusBadRequest)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(wasm.SigningKey{
-			TenantID:       "acme",
-			KeyFingerprint: fp,
-			KeyType:        "ssh",
-			PublicKey:      pubKey,
-			PrincipalID:    "usr_dev",
+		authMu.Lock()
+		isRevoked := keyRevoked
+		authMu.Unlock()
+		if tenantID != "acme" || req.Fingerprint != fp || isRevoked {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []any{},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{
+				{
+					"id":                  "sshk_dev",
+					"kind":                "ssh",
+					"principal_id":        "usr_dev",
+					"fingerprint":         fp,
+					"public_key_material": pubKey,
+					"key_rev_epoch":       1,
+				},
+			},
 		})
 	}))
 	defer authSrv.Close()
@@ -572,5 +593,42 @@ func TestDaemon_SignatureVerifierWiringAndRequiredSignatures(t *testing.T) {
 	}, reader)
 	if err != nil || resUnsigned.Allowed {
 		t.Fatalf("unsigned commit EvaluatePush = (%+v, %v), want rejected", resUnsigned, err)
+	}
+
+	// Unknown/unregistered SSH key -> stravin-auth returns 200 {"keys": []} -> rejected.
+	_, unknownPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey(unknown): %v", err)
+	}
+	unknownSigner, err := ssh.NewSignerFromKey(unknownPriv)
+	if err != nil {
+		t.Fatalf("ssh.NewSignerFromKey(unknown): %v", err)
+	}
+	unknownCommitPayload := fmt.Sprintf("tree %s\nauthor Dev <dev@acme.io> 1001 +0000\ncommitter Dev <dev@acme.io> 1001 +0000\n\nunknown key commit\n", treeObj.OID.String())
+	unknownArmor := strings.ReplaceAll(makePhase6SSHSIGArmor(t, unknownSigner, []byte(unknownCommitPayload)), "\n", "\n ")
+	unknownCommitRaw := fmt.Sprintf("tree %s\nauthor Dev <dev@acme.io> 1001 +0000\ncommitter Dev <dev@acme.io> 1001 +0000\ngpgsig %s\n\nunknown key commit\n", treeObj.OID.String(), unknownArmor)
+	unknownCommit := makeBenchObj(pack.ObjCommit, []byte(unknownCommitRaw))
+	parsed.Objects[unknownCommit.OID] = unknownCommit
+
+	resUnknown, err := composite.EvaluatePush(context.Background(), wasm.PushContext{
+		TenantID: "acme", RepoID: "core", DefaultBranch: "refs/heads/main", Operation: wasm.OperationReceivePack,
+		Updates: []wasm.RefUpdate{{Ref: "refs/heads/main", OldOIDHex: ddb.ZeroOID, NewOIDHex: unknownCommit.OID.String()}},
+	}, reader)
+	if err != nil || resUnknown.Allowed {
+		t.Fatalf("unregistered key commit EvaluatePush = (%+v, %v), want rejected", resUnknown, err)
+	}
+
+	// Revoked SSH key -> cache evicted and stravin-auth returns 200 {"keys": []} -> previously valid commit rejected.
+	authMu.Lock()
+	keyRevoked = true
+	authMu.Unlock()
+	sigVerifier.HandleRevocationEvent(wasm.EventSSHSigningKeyRevoked, "acme", fp)
+
+	resRevoked, err := composite.EvaluatePush(context.Background(), wasm.PushContext{
+		TenantID: "acme", RepoID: "core", DefaultBranch: "refs/heads/main", Operation: wasm.OperationReceivePack,
+		Updates: []wasm.RefUpdate{{Ref: "refs/heads/main", OldOIDHex: ddb.ZeroOID, NewOIDHex: signedCommit.OID.String()}},
+	}, reader)
+	if err != nil || resRevoked.Allowed {
+		t.Fatalf("revoked key commit EvaluatePush = (%+v, %v), want rejected", resRevoked, err)
 	}
 }
