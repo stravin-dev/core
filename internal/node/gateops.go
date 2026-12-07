@@ -13,6 +13,7 @@ import (
 
 	"stravin.dev/core/internal/hooks/wasm"
 	"stravin.dev/core/internal/lease"
+	"stravin.dev/core/internal/pack"
 	"stravin.dev/core/internal/rpc"
 	"stravin.dev/core/internal/storage/ddb"
 	"stravin.dev/core/internal/telemetry"
@@ -32,6 +33,7 @@ type GateOpsServerConfig struct {
 	LeaseRefresher      *LeaseRefresher
 	HookEngine          HookEvaluator
 	VerdictOutbox       *VerdictOutbox
+	SignatureVerifier   *wasm.SignatureVerifier
 	MergeTokenVerifier  MergeTokenVerifier
 	ProtectedRefs       ProtectedRefChecker
 	ScopedTokenVerifier PrincipalClaimsVerifier
@@ -49,6 +51,7 @@ type GateOpsServer struct {
 	leaseRefresher      *LeaseRefresher
 	hookEngine          HookEvaluator
 	verdictOutbox       *VerdictOutbox
+	sigVerifier         *wasm.SignatureVerifier
 	mergeTokenVerifier  MergeTokenVerifier
 	protectedRefs       ProtectedRefChecker
 	scopedTokenVerifier PrincipalClaimsVerifier
@@ -86,6 +89,7 @@ func NewGateOpsServer(cfg GateOpsServerConfig) (*GateOpsServer, error) {
 		leaseRefresher:      cfg.LeaseRefresher,
 		hookEngine:          cfg.HookEngine,
 		verdictOutbox:       cfg.VerdictOutbox,
+		sigVerifier:         cfg.SignatureVerifier,
 		mergeTokenVerifier:  cfg.MergeTokenVerifier,
 		protectedRefs:       cfg.ProtectedRefs,
 		scopedTokenVerifier: cfg.ScopedTokenVerifier,
@@ -266,6 +270,17 @@ func (s *GateOpsServer) handleAtomicRefCAS(
 		}
 	}
 
+	var reader wasm.ObjectReader
+	if s.hookEngine != nil && hasNonDeleteRefUpdate(cmds) {
+		handle, syncErr := s.materializer.SyncPacksAndPin(ctx, repoKey, repoMeta)
+		if syncErr != nil {
+			return nil, mapSyncError(repoKey, syncErr)
+		}
+		defer handle.Release()
+		packReader := pack.NewPackReader(nil, handle.BaseResolver())
+		reader = NewPackObjectReaderAdapterWithSignatures(packReader, s.sigVerifier, string(repoKey.TenantID))
+	}
+
 	pushCtx := buildWasmPushContextWithOptions(pushContextOptions{
 		Repo:              repoKey,
 		Meta:              repoMeta,
@@ -275,7 +290,7 @@ func (s *GateOpsServer) handleAtomicRefCAS(
 		GateAuthorization: gateAuth,
 		Updates:           cmds,
 	})
-	hookRes, err := evaluateRefWriteHooks(ctx, s.hookEngine, s.verdictOutbox, repoKey, repoMeta, traceParent, pushCtx, nil)
+	hookRes, err := evaluateRefWriteHooks(ctx, s.hookEngine, s.verdictOutbox, repoKey, repoMeta, traceParent, pushCtx, reader)
 	if err != nil {
 		return nil, err
 	}
@@ -357,4 +372,13 @@ func (s *GateOpsServer) recordGateOpsRejection(
 		Message:      reason,
 		ProtectedRef: true,
 	}, reason)
+}
+
+func hasNonDeleteRefUpdate(cmds []ddb.RefUpdate) bool {
+	for _, c := range cmds {
+		if !ddb.IsZeroOID(c.NewOID) {
+			return true
+		}
+	}
+	return false
 }

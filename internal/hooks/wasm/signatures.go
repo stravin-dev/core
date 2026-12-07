@@ -36,6 +36,7 @@ const (
 	defaultSigningKeyCacheSize = 4096
 	defaultVerifiedMemoSize    = 16384
 	maxResolveResponseBytes    = 64 << 10
+	tenantHeaderName           = "X-Stravin-Tenant-ID"
 )
 
 // ErrSigningKeyNotFound is returned by SigningKeyResolver when no registered key matches.
@@ -97,18 +98,29 @@ func NewHTTPSigningKeyResolver(baseURL string, client *http.Client) *HTTPSigning
 	}
 }
 
-type resolveSigningKeyRequest struct {
-	TenantID       string `json:"tenant_id"`
-	KeyFingerprint string `json:"key_fingerprint"`
-	KeyType        string `json:"key_type"`
+type resolveSigningKeysRequest struct {
+	Fingerprint string `json:"fingerprint"`
+}
+
+type resolvedSigningKeyWire struct {
+	ID                string `json:"id"`
+	Kind              string `json:"kind"` // "gpg" | "ssh"
+	PrincipalID       string `json:"principal_id"`
+	Fingerprint       string `json:"fingerprint"`
+	GPGKeyID          string `json:"gpg_key_id,omitempty"`
+	PublicKeyMaterial string `json:"public_key_material"`
+	KeyRevEpoch       int64  `json:"key_rev_epoch"`
+	Revoked           bool   `json:"revoked,omitempty"`
+}
+
+type resolveSigningKeysResponse struct {
+	Keys []resolvedSigningKeyWire `json:"keys"`
 }
 
 // ResolveSigningKey queries stravin-auth POST /v1/auth/signing-keys/resolve.
 func (r *HTTPSigningKeyResolver) ResolveSigningKey(ctx context.Context, tenantID, keyFingerprint, keyType string) (SigningKey, error) {
-	body, err := json.Marshal(resolveSigningKeyRequest{
-		TenantID:       tenantID,
-		KeyFingerprint: keyFingerprint,
-		KeyType:        keyType,
+	body, err := json.Marshal(resolveSigningKeysRequest{
+		Fingerprint: keyFingerprint,
 	})
 	if err != nil {
 		return SigningKey{}, err
@@ -118,6 +130,7 @@ func (r *HTTPSigningKeyResolver) ResolveSigningKey(ctx context.Context, tenantID
 		return SigningKey{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(tenantHeaderName, strings.TrimSpace(tenantID))
 
 	resp, err := r.client.Do(req)
 	if err != nil {
@@ -131,11 +144,38 @@ func (r *HTTPSigningKeyResolver) ResolveSigningKey(ctx context.Context, tenantID
 	if resp.StatusCode != http.StatusOK {
 		return SigningKey{}, fmt.Errorf("hooks/wasm: signing-keys resolve returned status %d", resp.StatusCode)
 	}
-	var key SigningKey
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResolveResponseBytes)).Decode(&key); err != nil {
+	var resolved resolveSigningKeysResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResolveResponseBytes)).Decode(&resolved); err != nil {
 		return SigningKey{}, fmt.Errorf("hooks/wasm: decode signing key response: %w", err)
 	}
-	return key, nil
+	wantType := strings.TrimSpace(keyType)
+	for _, k := range resolved.Keys {
+		if wantType != "" && !strings.EqualFold(strings.TrimSpace(k.Kind), wantType) {
+			continue
+		}
+		fp := strings.TrimSpace(k.Fingerprint)
+		if fp == "" {
+			fp = keyFingerprint
+		}
+		kind := strings.ToLower(strings.TrimSpace(k.Kind))
+		if kind == "" {
+			kind = strings.ToLower(wantType)
+		}
+		var revEpoch uint64
+		if k.KeyRevEpoch > 0 {
+			revEpoch = uint64(k.KeyRevEpoch)
+		}
+		return SigningKey{
+			TenantID:       strings.TrimSpace(tenantID),
+			KeyFingerprint: fp,
+			KeyType:        kind,
+			PublicKey:      k.PublicKeyMaterial,
+			PrincipalID:    k.PrincipalID,
+			Revoked:        k.Revoked,
+			RevEpoch:       revEpoch,
+		}, nil
+	}
+	return SigningKey{}, ErrSigningKeyNotFound
 }
 
 // RawCommitData pairs a commit OID with its raw Git commit object bytes for batch verification.
@@ -253,15 +293,59 @@ func (v *SignatureVerifier) VerifyCommit(ctx context.Context, tenantID, commitOI
 	if rawSig == "" {
 		return SignatureResult{CommitOID: commitOID, Status: SignatureUnverified, Reason: "commit is unsigned"}
 	}
+	return v.verifyArmoredPayload(ctx, tenantID, commitOID, rawSig, signedPayload)
+}
 
+// VerifyTag verifies the cryptographic signature of a single raw Git annotated tag object
+// (ADR-0007 §2.2 & §5.3). Annotated tag signatures appear as an ASCII-armored PGP or SSH
+// signature appended directly after the tag message.
+func (v *SignatureVerifier) VerifyTag(ctx context.Context, tenantID, tagOID string, rawTag []byte) SignatureResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return SignatureResult{CommitOID: tagOID, Status: SignatureUnknown, Reason: "verification budget exceeded"}
+	}
+
+	rawSig, signedPayload := extractTagSignature(rawTag)
+	if rawSig == "" {
+		return SignatureResult{CommitOID: tagOID, Status: SignatureUnverified, Reason: "tag is unsigned"}
+	}
+	return v.verifyArmoredPayload(ctx, tenantID, tagOID, rawSig, signedPayload)
+}
+
+func (v *SignatureVerifier) verifyArmoredPayload(ctx context.Context, tenantID, objectOID, rawSig, signedPayload string) SignatureResult {
 	switch {
 	case strings.Contains(rawSig, "-----BEGIN SSH SIGNATURE-----"):
-		return v.verifySSHCommit(ctx, tenantID, commitOID, rawSig, signedPayload)
+		return v.verifySSHCommit(ctx, tenantID, objectOID, rawSig, signedPayload)
 	case strings.Contains(rawSig, "-----BEGIN PGP SIGNATURE-----"):
-		return v.verifyGPGCommit(ctx, tenantID, commitOID, rawSig, signedPayload)
+		return v.verifyGPGCommit(ctx, tenantID, objectOID, rawSig, signedPayload)
 	default:
-		return SignatureResult{CommitOID: commitOID, Status: SignatureUnverified, Reason: "unsupported signature armor"}
+		return SignatureResult{CommitOID: objectOID, Status: SignatureUnverified, Reason: "unsupported signature armor"}
 	}
+}
+
+// HasTagSignature reports whether rawTag contains an embedded PGP or SSH signature block.
+func HasTagSignature(rawTag []byte) bool {
+	rawSig, _ := extractTagSignature(rawTag)
+	return rawSig != ""
+}
+
+// ParseTagTarget extracts the target object OID hex and type ("commit", "tag", "tree", "blob")
+// from the header of a raw Git annotated tag object.
+func ParseTagTarget(rawTag []byte) (targetOIDHex, targetType string, ok bool) {
+	header := rawTag
+	if idx := bytes.Index(rawTag, []byte("\n\n")); idx >= 0 {
+		header = rawTag[:idx]
+	}
+	for _, line := range bytes.Split(header, []byte("\n")) {
+		if after, found := bytes.CutPrefix(line, []byte("object ")); found {
+			targetOIDHex = strings.TrimSpace(string(after))
+		} else if after, found := bytes.CutPrefix(line, []byte("type ")); found {
+			targetType = strings.TrimSpace(string(after))
+		}
+	}
+	return targetOIDHex, targetType, targetOIDHex != "" && targetType != ""
 }
 
 // VerifyCommitsBatch verifies multiple commits with bounded parallelism inside pool
@@ -626,6 +710,31 @@ func extractCommitSignatureHeader(raw []byte) (rawSig, signedPayload string) {
 	}
 	payloadBuf.Write(bodySection)
 	return strings.TrimRight(sigBuf.String(), "\n"), payloadBuf.String()
+}
+
+// extractTagSignature splits a raw Git annotated tag object into its embedded
+// PGP/SSH signature armor and the exact signed tag payload preceding the armor.
+func extractTagSignature(raw []byte) (rawSig, signedPayload string) {
+	if len(raw) == 0 {
+		return "", ""
+	}
+	markers := [][]byte{
+		[]byte("-----BEGIN SSH SIGNATURE-----"),
+		[]byte("-----BEGIN PGP SIGNATURE-----"),
+	}
+	bestIdx := -1
+	for _, m := range markers {
+		if idx := bytes.Index(raw, m); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
+			// Marker must start at beginning of a line (or start of buffer).
+			if idx == 0 || raw[idx-1] == '\n' {
+				bestIdx = idx
+			}
+		}
+	}
+	if bestIdx < 0 {
+		return "", ""
+	}
+	return strings.TrimRight(string(raw[bestIdx:]), "\n"), string(raw[:bestIdx])
 }
 
 // extractPGPKeyHint extracts an explicit KeyID armor header when present, or parses

@@ -79,6 +79,8 @@ type DaemonConfig struct {
 	WasmHookCacheTTL         time.Duration
 	GateJWKSURL              string
 	AuthJWKSURL              string
+	AuthURL                  string
+	SignatureVerifier        *wasm.SignatureVerifier
 	NATSURL                  string
 	DirectVerdictPublisher   DirectVerdictPublisher
 	OnReady                  func(grpcAddr, healthAddr string)
@@ -171,6 +173,7 @@ func LoadDaemonConfigFromEnv() DaemonConfig {
 		WasmHookCacheTTL:         wasmHookCacheTTL,
 		GateJWKSURL:              strings.TrimSpace(os.Getenv("STRAVIN_GATE_JWKS_URL")),
 		AuthJWKSURL:              strings.TrimSpace(os.Getenv("STRAVIN_AUTH_JWKS_URL")),
+		AuthURL:                  strings.TrimSpace(os.Getenv("STRAVIN_AUTH_URL")),
 		NATSURL:                  strings.TrimSpace(os.Getenv("STRAVIN_NATS_URL")),
 	}
 }
@@ -444,6 +447,8 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 		return fmt.Errorf("node: init admin grpc server: %w", err)
 	}
 
+	sigVerifier := resolveSignatureVerifier(cfg)
+
 	writeHandler := cfg.WriteHandler
 	if writeHandler == nil {
 		writeHandler, err = NewReceivePackHandler(ReceivePackConfig{
@@ -454,6 +459,7 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 			LeaseRefresher:          refresher,
 			HookEngine:              compositeHooks,
 			VerdictOutbox:           verdictOutbox,
+			SignatureVerifier:       sigVerifier,
 			PrincipalClaimsVerifier: scopedTokenVerifier,
 			Region:                  cfg.Region,
 			Telemetry:               tp,
@@ -492,6 +498,7 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 		LeaseRefresher:      refresher,
 		HookEngine:          compositeHooks,
 		VerdictOutbox:       verdictOutbox,
+		SignatureVerifier:   sigVerifier,
 		ScopedTokenVerifier: scopedTokenVerifier,
 		MergeTokenVerifier:  mergeTokenVerifier,
 		ProtectedRefs:       protectedRefs,
@@ -510,6 +517,7 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 		LeaseRefresher:      refresher,
 		HookEngine:          compositeHooks,
 		VerdictOutbox:       verdictOutbox,
+		SignatureVerifier:   sigVerifier,
 		MergeTokenVerifier:  mergeTokenVerifier,
 		ProtectedRefs:       protectedRefs,
 		ScopedTokenVerifier: scopedTokenVerifier,
@@ -648,6 +656,18 @@ func resolveGitExecConfig(cfg gitexec.Config, logger *slog.Logger) gitexec.Confi
 		cfg.Logger = logger
 	}
 	return cfg
+}
+
+func resolveSignatureVerifier(cfg DaemonConfig) *wasm.SignatureVerifier {
+	if cfg.SignatureVerifier != nil {
+		return cfg.SignatureVerifier
+	}
+	if authURL := strings.TrimSpace(cfg.AuthURL); authURL != "" {
+		return wasm.NewSignatureVerifier(wasm.SignatureVerifierConfig{
+			Resolver: wasm.NewHTTPSigningKeyResolver(authURL, nil),
+		})
+	}
+	return nil
 }
 
 func envOrDefault(key, fallback string) string {

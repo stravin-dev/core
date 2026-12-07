@@ -482,32 +482,62 @@ func (a *packObjectReaderAdapter) ListNewCommitsPaged(ctx context.Context, oldOI
 	}, nil
 }
 
-func (a *packObjectReaderAdapter) GetSignatureStatus(ctx context.Context, commitOIDHex string) (wasm.SignatureResult, error) {
+func (a *packObjectReaderAdapter) GetSignatureStatus(ctx context.Context, objectOIDHex string) (wasm.SignatureResult, error) {
 	if a.sigVerifier == nil {
 		return wasm.SignatureResult{
-			CommitOID: commitOIDHex,
+			CommitOID: objectOIDHex,
 			Status:    wasm.SignatureUnknown,
 			Reason:    "signature verifier not configured",
 		}, nil
 	}
-	oid, err := pack.ParseOID(commitOIDHex)
+	return a.verifyObjectSignature(ctx, objectOIDHex, 0)
+}
+
+const maxTagPeelDepth = 8
+
+func (a *packObjectReaderAdapter) verifyObjectSignature(ctx context.Context, objectOIDHex string, depth int) (wasm.SignatureResult, error) {
+	if depth > maxTagPeelDepth {
+		return wasm.SignatureResult{
+			CommitOID: objectOIDHex,
+			Status:    wasm.SignatureUnverified,
+			Reason:    "nested tag depth exceeded",
+		}, nil
+	}
+	oid, err := pack.ParseOID(objectOIDHex)
 	if err != nil {
 		return wasm.SignatureResult{}, err
 	}
 	typ, raw, err := a.inner.ReadObject(oid)
 	if err != nil {
 		return wasm.SignatureResult{
-			CommitOID: commitOIDHex,
+			CommitOID: objectOIDHex,
 			Status:    wasm.SignatureUnknown,
 			Reason:    err.Error(),
 		}, nil
 	}
-	if typ != pack.ObjCommit {
+	switch typ {
+	case pack.ObjCommit:
+		return a.sigVerifier.VerifyCommit(ctx, a.tenantID, objectOIDHex, raw), nil
+	case pack.ObjTag:
+		if wasm.HasTagSignature(raw) {
+			return a.sigVerifier.VerifyTag(ctx, a.tenantID, objectOIDHex, raw), nil
+		}
+		// ADR-0007 §2.2: unsigned annotated tag may still satisfy required_signatures
+		// if its peeled target commit carries a verified signature.
+		targetOID, targetType, ok := wasm.ParseTagTarget(raw)
+		if !ok || (targetType != "commit" && targetType != "tag") {
+			return wasm.SignatureResult{
+				CommitOID: objectOIDHex,
+				Status:    wasm.SignatureUnverified,
+				Reason:    "annotated tag is unsigned and has no verifiable target commit",
+			}, nil
+		}
+		return a.verifyObjectSignature(ctx, targetOID, depth+1)
+	default:
 		return wasm.SignatureResult{
-			CommitOID: commitOIDHex,
+			CommitOID: objectOIDHex,
 			Status:    wasm.SignatureUnverified,
-			Reason:    "object is not a commit",
+			Reason:    "object is neither commit nor annotated tag",
 		}, nil
 	}
-	return a.sigVerifier.VerifyCommit(ctx, a.tenantID, commitOIDHex, raw), nil
 }

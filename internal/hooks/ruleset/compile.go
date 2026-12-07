@@ -248,6 +248,44 @@ func (rs *compiledRuleset) matchesRef(ref, defaultBranch string) bool {
 	return true
 }
 
+// protectsRefForBudget reports whether this active ruleset classifies ref as a
+// protected target for ADR-0007 §5.4 inline-budget enforcement (protected refs
+// reject with INLINE_EVALUATION_BUDGET_EXCEEDED; unprotected refs defer).
+func (rs *compiledRuleset) protectsRefForBudget(scopeType, repoID, ref, defaultBranch string) bool {
+	if rs.raw.Enforcement != EnforcementActive || rs.raw.TargetCategory == CategoryPush {
+		return false
+	}
+	if !rs.matchesRepo(scopeType, repoID) || !rs.matchesRef(ref, defaultBranch) {
+		return false
+	}
+	if rs.raw.TargetCategory == CategoryTag {
+		return true
+	}
+	for _, cr := range rs.rules {
+		switch cr.raw.Type {
+		case RulePullRequestApprovals, RuleCodeOwnersReview, RuleRequiredStatusChecks, RuleMergeQueue,
+			RuleCreation, RuleUpdate, RuleDeletion, RuleNonFastForward:
+			return true
+		}
+	}
+	// A branch ruleset with only A4 rules protects explicitly targeted refs
+	// (e.g. ~DEFAULT_BRANCH, refs/heads/main, refs/heads/release/*), whereas a
+	// blanket ~ALL / refs/heads/* / refs/heads/** A4 ruleset defers on feature branches.
+	for _, inc := range rs.includeRefs {
+		if !isBlanketBranchPattern(inc) && inc.Match(ref, defaultBranch, rs.raw.TargetCategory) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBlanketBranchPattern(p CompiledRefPattern) bool {
+	if p.kind == patternAll {
+		return true
+	}
+	return (p.kind == patternSingleSegPrefix || p.kind == patternRecursivePrefix) && p.prefix == "refs/heads/"
+}
+
 func isContentRuleType(t RuleType) bool {
 	switch t {
 	case RuleFilePathRestriction, RuleMaxFilePathLength, RuleFileExtensionRestriction, RuleMaxFileSize:

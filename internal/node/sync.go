@@ -621,6 +621,22 @@ func (m *Materializer) SyncAndPin(ctx context.Context, repo tenant.RepoKey) (Syn
 	}, nil
 }
 
+// SyncPacksAndPin ensures all active packfiles for repo are present in the warm
+// NVMe cache and returns a pinned RepoHandle without materializing reftable refs
+// or spawning git subprocesses. Used by AtomicRefCAS for repo-backed object inspection.
+func (m *Materializer) SyncPacksAndPin(ctx context.Context, repo tenant.RepoKey, meta ddb.RepoMeta) (*cache.RepoHandle, error) {
+	if !m.shouldReconcilePrune(repo) && m.isManifestSynced(repo, meta.ManifestVersion) {
+		if handle, err := m.cache.Pin(repo); err == nil {
+			return handle, nil
+		}
+		m.invalidateDiskVersions(repo)
+	}
+	return m.cache.Materialize(ctx, repo, func(syncCtx context.Context, _ string) error {
+		_, _, _, syncErr := m.syncManifestPacks(syncCtx, repo, meta)
+		return syncErr
+	})
+}
+
 func (m *Materializer) recordLastSync(repo tenant.RepoKey, meta ddb.RepoMeta, refs []ddb.RefState) {
 	cp := make([]ddb.RefState, len(refs))
 	copy(cp, refs)

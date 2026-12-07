@@ -3,9 +3,15 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -14,11 +20,18 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"golang.org/x/crypto/ssh"
 
+	"stravin.dev/core/internal/cache"
 	"stravin.dev/core/internal/crypto"
 	"stravin.dev/core/internal/gitexec"
+	"stravin.dev/core/internal/hooks/ruleset"
+	"stravin.dev/core/internal/hooks/wasm"
+	"stravin.dev/core/internal/pack"
 	"stravin.dev/core/internal/rpc"
+	"stravin.dev/core/internal/storage/ddb"
 	"stravin.dev/core/internal/storage/s3"
+	"stravin.dev/core/internal/telemetry"
 	"stravin.dev/core/internal/tenant"
 )
 
@@ -342,5 +355,280 @@ func TestParseUploadPackLimitsFromEnv_ValidationErrors(t *testing.T) {
 				t.Errorf("ParseUploadPackLimitsFromEnv(max=%q, timeout=%q) = nil, want error", tc.maxEnv, tc.waitEnv)
 			}
 		})
+	}
+}
+
+func TestLoadDaemonConfigFromEnv_AuthURL(t *testing.T) {
+	t.Setenv("STRAVIN_AUTH_URL", "")
+	if cfg := LoadDaemonConfigFromEnv(); cfg.AuthURL != "" {
+		t.Fatalf("AuthURL = %q, want empty", cfg.AuthURL)
+	}
+
+	t.Setenv("STRAVIN_AUTH_URL", "  http://stravin-auth.internal:8080/  ")
+	if cfg := LoadDaemonConfigFromEnv(); cfg.AuthURL != "http://stravin-auth.internal:8080/" {
+		t.Fatalf("AuthURL = %q, want %q", cfg.AuthURL, "http://stravin-auth.internal:8080/")
+	}
+}
+
+func TestDaemon_SignatureVerifierWiringAndRequiredSignatures(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("ssh.NewSignerFromKey: %v", err)
+	}
+	fp := ssh.FingerprintSHA256(signer.PublicKey())
+	pubKey := string(ssh.MarshalAuthorizedKey(signer.PublicKey()))
+
+	var (
+		authMu     sync.Mutex
+		keyRevoked bool
+	)
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/auth/signing-keys/resolve" {
+			http.NotFound(w, r)
+			return
+		}
+		tenantID := strings.TrimSpace(r.Header.Get("X-Stravin-Tenant-ID"))
+		if tenantID == "" {
+			http.Error(w, "missing X-Stravin-Tenant-ID", http.StatusBadRequest)
+			return
+		}
+		var req struct {
+			Fingerprint string `json:"fingerprint"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if strings.TrimSpace(req.Fingerprint) == "" {
+			http.Error(w, "fingerprint is required", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		authMu.Lock()
+		isRevoked := keyRevoked
+		authMu.Unlock()
+		if tenantID != "acme" || req.Fingerprint != fp || isRevoked {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []any{},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{
+				{
+					"id":                  "sshk_dev",
+					"kind":                "ssh",
+					"principal_id":        "usr_dev",
+					"fingerprint":         fp,
+					"public_key_material": pubKey,
+					"key_rev_epoch":       1,
+				},
+			},
+		})
+	}))
+	defer authSrv.Close()
+
+	// Unconfigured AuthURL -> nil verifier.
+	t.Setenv("STRAVIN_AUTH_URL", "")
+	if got := resolveSignatureVerifier(LoadDaemonConfigFromEnv()); got != nil {
+		t.Fatalf("resolveSignatureVerifier(empty) = %v, want nil", got)
+	}
+
+	// Configured STRAVIN_AUTH_URL -> wired into ReceivePackHandler, GitDataServer, and GateOpsServer.
+	t.Setenv("STRAVIN_AUTH_URL", authSrv.URL)
+	cfg := LoadDaemonConfigFromEnv()
+	sigVerifier := resolveSignatureVerifier(cfg)
+	if sigVerifier == nil {
+		t.Fatal("resolveSignatureVerifier(STRAVIN_AUTH_URL) = nil, want non-nil")
+	}
+
+	nvmeCache, err := cache.New(cache.Config{Root: t.TempDir()})
+	if err != nil {
+		t.Fatalf("cache.New: %v", err)
+	}
+	metaStore := newFakeMetadataStore()
+	packFetcher := newFakePackFetcher()
+	gitExec := gitexec.NewSubprocessExecutor(gitexec.Config{DefaultTimeout: 5 * time.Second})
+	mat, err := NewMaterializer(MaterializerConfig{
+		Meta:                    metaStore,
+		Packs:                   packFetcher,
+		Cache:                   nvmeCache,
+		GitExecutor:             gitExec,
+		Telemetry:               telemetry.NewNoopProvider(),
+		AuxIndexRefreshInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewMaterializer: %v", err)
+	}
+	defer mat.Close()
+
+	committer := &fakeMergeCommitter{metaStore: metaStore}
+	packPutter := &fakeInitPackStore{fetcher: packFetcher}
+	refresher, err := NewLeaseRefresher(LeaseRefresherConfig{
+		Store:  &fakeRegionalLeaseStore{},
+		Region: "us-east-1",
+	})
+	if err != nil {
+		t.Fatalf("NewLeaseRefresher: %v", err)
+	}
+
+	rpHandler, err := NewReceivePackHandler(ReceivePackConfig{
+		Materializer:      mat,
+		Cache:             nvmeCache,
+		Packs:             packPutter,
+		Committer:         committer,
+		LeaseRefresher:    refresher,
+		SignatureVerifier: sigVerifier,
+		Region:            "us-east-1",
+	})
+	if err != nil {
+		t.Fatalf("NewReceivePackHandler: %v", err)
+	}
+	if rpHandler.sigVerifier != sigVerifier {
+		t.Fatal("ReceivePackHandler.sigVerifier not wired")
+	}
+
+	gitDataSrv, err := NewGitDataServer(GitDataServerConfig{
+		Materializer:      mat,
+		GitDataExec:       gitExec,
+		Cache:             nvmeCache,
+		Packs:             packPutter,
+		Committer:         committer,
+		SignatureVerifier: sigVerifier,
+		Region:            "us-east-1",
+	})
+	if err != nil {
+		t.Fatalf("NewGitDataServer: %v", err)
+	}
+	if gitDataSrv.sigVerifier != sigVerifier {
+		t.Fatal("GitDataServer.sigVerifier not wired")
+	}
+
+	gateOpsSrv, err := NewGateOpsServer(GateOpsServerConfig{
+		Materializer:      mat,
+		Committer:         committer,
+		SignatureVerifier: sigVerifier,
+		Region:            "us-east-1",
+	})
+	if err != nil {
+		t.Fatalf("NewGateOpsServer: %v", err)
+	}
+	if gateOpsSrv.sigVerifier != sigVerifier {
+		t.Fatal("GateOpsServer.sigVerifier not wired")
+	}
+
+	// End-to-end verification: validly SSH-signed commit and annotated tag pass required_signatures
+	// via the daemon-configured HTTP signing-key resolver, while unsigned objects are rejected.
+	treeObj := makeBenchObj(pack.ObjTree, buildBenchTreeBytes(nil))
+	unsignedCommit := makeBenchCommit(treeObj.OID, nil, "unsigned\n")
+
+	signedCommitPayload := fmt.Sprintf("tree %s\nauthor Dev <dev@acme.io> 1000 +0000\ncommitter Dev <dev@acme.io> 1000 +0000\n\nsigned commit\n", treeObj.OID.String())
+	commitArmor := strings.ReplaceAll(makePhase6SSHSIGArmor(t, signer, []byte(signedCommitPayload)), "\n", "\n ")
+	signedCommitRaw := fmt.Sprintf("tree %s\nauthor Dev <dev@acme.io> 1000 +0000\ncommitter Dev <dev@acme.io> 1000 +0000\ngpgsig %s\n\nsigned commit\n", treeObj.OID.String(), commitArmor)
+	signedCommit := makeBenchObj(pack.ObjCommit, []byte(signedCommitRaw))
+
+	signedTagPayload := fmt.Sprintf("object %s\ntype commit\ntag v2.0.0\ntagger Dev <dev@acme.io> 1000 +0000\n\nRelease v2.0.0\n", unsignedCommit.OID.String())
+	signedTag := makeBenchObj(pack.ObjTag, []byte(signedTagPayload+makePhase6SSHSIGArmor(t, signer, []byte(signedTagPayload))+"\n"))
+
+	parsed := &pack.ParsedPack{
+		HashAlgorithm: pack.SHA1,
+		Objects: map[pack.OID]*pack.Object{
+			treeObj.OID:        treeObj,
+			unsignedCommit.OID: unsignedCommit,
+			signedCommit.OID:   signedCommit,
+			signedTag.OID:      signedTag,
+		},
+	}
+	reader := NewPackObjectReaderAdapterWithSignatures(pack.NewPackReader(parsed, nil), sigVerifier, "acme")
+
+	policy := ruleset.PolicyData{
+		SchemaVersion: ruleset.PolicySchemaVersionV1,
+		TenantID:      "acme",
+		ScopeType:     ruleset.ScopeTypeRepo,
+		ScopeID:       "core",
+		Rulesets: []ruleset.Ruleset{
+			{
+				RulesetID:      "rs-branch-sig",
+				PolicyVersion:  1,
+				TargetCategory: ruleset.CategoryBranch,
+				Enforcement:    ruleset.EnforcementActive,
+				RefSelector:    ruleset.RefSelector{Include: []string{"refs/heads/main"}},
+				Rules:          []ruleset.Rule{{RuleID: "r-branch-sig", Type: ruleset.RuleRequiredSignatures, BypassPolicy: ruleset.BypassPolicyNone}},
+			},
+			{
+				RulesetID:      "rs-tag-sig",
+				PolicyVersion:  1,
+				TargetCategory: ruleset.CategoryTag,
+				Enforcement:    ruleset.EnforcementActive,
+				RefSelector:    ruleset.RefSelector{Include: []string{"refs/tags/v*"}},
+				Rules:          []ruleset.Rule{{RuleID: "r-tag-sig", Type: ruleset.RuleRequiredSignatures, BypassPolicy: ruleset.BypassPolicyNone}},
+			},
+		},
+	}
+	composite := buildPhase6EvaluatorForPolicy(t, policy, nil)
+
+	resCommit, err := composite.EvaluatePush(context.Background(), wasm.PushContext{
+		TenantID: "acme", RepoID: "core", DefaultBranch: "refs/heads/main", Operation: wasm.OperationReceivePack,
+		Updates: []wasm.RefUpdate{{Ref: "refs/heads/main", OldOIDHex: ddb.ZeroOID, NewOIDHex: signedCommit.OID.String()}},
+	}, reader)
+	if err != nil || !resCommit.Allowed {
+		t.Fatalf("signed commit EvaluatePush = (%+v, %v), want allowed", resCommit, err)
+	}
+
+	resTag, err := composite.EvaluatePush(context.Background(), wasm.PushContext{
+		TenantID: "acme", RepoID: "core", DefaultBranch: "refs/heads/main", Operation: wasm.OperationReceivePack,
+		Updates: []wasm.RefUpdate{{Ref: "refs/tags/v2.0.0", OldOIDHex: ddb.ZeroOID, NewOIDHex: signedTag.OID.String()}},
+	}, reader)
+	if err != nil || !resTag.Allowed {
+		t.Fatalf("signed tag EvaluatePush = (%+v, %v), want allowed", resTag, err)
+	}
+
+	resUnsigned, err := composite.EvaluatePush(context.Background(), wasm.PushContext{
+		TenantID: "acme", RepoID: "core", DefaultBranch: "refs/heads/main", Operation: wasm.OperationReceivePack,
+		Updates: []wasm.RefUpdate{{Ref: "refs/heads/main", OldOIDHex: ddb.ZeroOID, NewOIDHex: unsignedCommit.OID.String()}},
+	}, reader)
+	if err != nil || resUnsigned.Allowed {
+		t.Fatalf("unsigned commit EvaluatePush = (%+v, %v), want rejected", resUnsigned, err)
+	}
+
+	// Unknown/unregistered SSH key -> stravin-auth returns 200 {"keys": []} -> rejected.
+	_, unknownPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey(unknown): %v", err)
+	}
+	unknownSigner, err := ssh.NewSignerFromKey(unknownPriv)
+	if err != nil {
+		t.Fatalf("ssh.NewSignerFromKey(unknown): %v", err)
+	}
+	unknownCommitPayload := fmt.Sprintf("tree %s\nauthor Dev <dev@acme.io> 1001 +0000\ncommitter Dev <dev@acme.io> 1001 +0000\n\nunknown key commit\n", treeObj.OID.String())
+	unknownArmor := strings.ReplaceAll(makePhase6SSHSIGArmor(t, unknownSigner, []byte(unknownCommitPayload)), "\n", "\n ")
+	unknownCommitRaw := fmt.Sprintf("tree %s\nauthor Dev <dev@acme.io> 1001 +0000\ncommitter Dev <dev@acme.io> 1001 +0000\ngpgsig %s\n\nunknown key commit\n", treeObj.OID.String(), unknownArmor)
+	unknownCommit := makeBenchObj(pack.ObjCommit, []byte(unknownCommitRaw))
+	parsed.Objects[unknownCommit.OID] = unknownCommit
+
+	resUnknown, err := composite.EvaluatePush(context.Background(), wasm.PushContext{
+		TenantID: "acme", RepoID: "core", DefaultBranch: "refs/heads/main", Operation: wasm.OperationReceivePack,
+		Updates: []wasm.RefUpdate{{Ref: "refs/heads/main", OldOIDHex: ddb.ZeroOID, NewOIDHex: unknownCommit.OID.String()}},
+	}, reader)
+	if err != nil || resUnknown.Allowed {
+		t.Fatalf("unregistered key commit EvaluatePush = (%+v, %v), want rejected", resUnknown, err)
+	}
+
+	// Revoked SSH key -> cache evicted and stravin-auth returns 200 {"keys": []} -> previously valid commit rejected.
+	authMu.Lock()
+	keyRevoked = true
+	authMu.Unlock()
+	sigVerifier.HandleRevocationEvent(wasm.EventSSHSigningKeyRevoked, "acme", fp)
+
+	resRevoked, err := composite.EvaluatePush(context.Background(), wasm.PushContext{
+		TenantID: "acme", RepoID: "core", DefaultBranch: "refs/heads/main", Operation: wasm.OperationReceivePack,
+		Updates: []wasm.RefUpdate{{Ref: "refs/heads/main", OldOIDHex: ddb.ZeroOID, NewOIDHex: signedCommit.OID.String()}},
+	}, reader)
+	if err != nil || resRevoked.Allowed {
+		t.Fatalf("revoked key commit EvaluatePush = (%+v, %v), want rejected", resRevoked, err)
 	}
 }

@@ -1,6 +1,7 @@
 package pack
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -164,39 +165,82 @@ func (r *PackReader) walkNewTree(
 	}
 	visitedTrees[treeOID] = struct{}{}
 
-	entries, err := ParseTreeWithAlgorithm(treeObj.Data, treeOID.Algorithm())
-	if err != nil {
-		return err
-	}
-
-	for _, e := range entries {
+	// Scan raw Git tree entries directly without materializing []TreeEntry or
+	// allocating path strings for existing repository objects that will be skipped.
+	raw := treeObj.Data
+	oidSize := DefaultHashAlgorithm(treeOID.Algorithm()).Size()
+	pos := 0
+	for pos < len(raw) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		fullPath := joinTreePath(prefix, e.Name)
-		if e.IsDir() {
-			if err := r.walkNewTree(ctx, fullPath, e.OID, depth+1, visitedTrees, fn); err != nil {
+		space := bytes.IndexByte(raw[pos:], ' ')
+		if space <= 0 {
+			return fmt.Errorf("tree entry missing mode separator: %w", ErrCorruptEntry)
+		}
+		mode, ok := parseOctalModeBytes(raw[pos : pos+space])
+		if !ok {
+			return fmt.Errorf("tree entry invalid mode: %w", ErrCorruptEntry)
+		}
+		pos += space + 1
+
+		nul := bytes.IndexByte(raw[pos:], 0)
+		if nul <= 0 {
+			return fmt.Errorf("tree entry missing name terminator: %w", ErrCorruptEntry)
+		}
+		nameBytes := raw[pos : pos+nul]
+		pos += nul + 1
+
+		if pos+oidSize > len(raw) {
+			return fmt.Errorf("tree entry truncated OID: %w", ErrCorruptEntry)
+		}
+		oid, err := OIDFromBytes(raw[pos : pos+oidSize])
+		if err != nil {
+			return fmt.Errorf("tree entry invalid OID: %w", ErrCorruptEntry)
+		}
+		pos += oidSize
+
+		obj, isNew := r.pack.Objects[oid]
+		if !isNew || obj == nil {
+			continue
+		}
+		if mode == 0o040000 {
+			if _, seen := visitedTrees[oid]; seen {
+				continue
+			}
+			fullPath := joinTreePath(prefix, string(nameBytes))
+			if err := r.walkNewTree(ctx, fullPath, oid, depth+1, visitedTrees, fn); err != nil {
 				return err
 			}
 			continue
 		}
-		// Skip blobs already present in the repository (only emit blobs new to the repo).
-		blobObj, isNewBlob := r.pack.Objects[e.OID]
-		if !isNewBlob || blobObj == nil {
-			continue
-		}
-		sz := r.newObjectSize(e.OID, blobObj)
+		fullPath := joinTreePath(prefix, string(nameBytes))
+		sz := r.newObjectSize(oid, obj)
 		if err := fn(NewObjectEntry{
-			OID:       e.OID,
+			OID:       oid,
 			Path:      fullPath,
-			Type:      blobObj.Type,
-			Mode:      e.Mode,
+			Type:      obj.Type,
+			Mode:      mode,
 			SizeBytes: sz,
 		}); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func parseOctalModeBytes(b []byte) (uint32, bool) {
+	if len(b) == 0 || len(b) > 10 {
+		return 0, false
+	}
+	var v uint32
+	for _, c := range b {
+		if c < '0' || c > '7' {
+			return 0, false
+		}
+		v = (v << 3) | uint32(c-'0')
+	}
+	return v, true
 }
 
 func (r *PackReader) newObjectSize(oid OID, obj *Object) int64 {
