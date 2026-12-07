@@ -208,6 +208,7 @@ func (e *Evaluator) evaluatePushRuleset(
 			}
 			recordFailureOrBypass(
 				scope,
+				req.AncestorOrgIDs,
 				rs,
 				cr,
 				"",
