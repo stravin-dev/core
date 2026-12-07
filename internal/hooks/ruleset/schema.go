@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -53,6 +54,10 @@ const (
 
 	// MaxBypassReasonLen caps mandatory bypass justifications (ADR-0007 §3.4).
 	MaxBypassReasonLen = 1000
+
+	// ServiceActorGate is the implicit Stravin Gate service principal, which is
+	// strictly forbidden from appearing in ruleset bypass_actors (ADR-0007 §3.1).
+	ServiceActorGate = "svc:stravin-gate"
 )
 
 // RuleType identifies a built-in ruleset rule evaluated natively by Core (ADR-0007 §2).
@@ -260,18 +265,30 @@ func (p PolicyData) Validate() error {
 }
 
 func validateBypassActor(scopeType string, actor BypassActor) error {
+	actorRef := strings.TrimSpace(actor.ActorRef)
+	if actorRef == "" {
+		return errors.New("empty actor_ref")
+	}
+	// ADR-0007 §3.1: svc:stravin-gate is an implicit system principal outside bypass_actors.
+	if strings.EqualFold(actorRef, ServiceActorGate) {
+		return errors.New("svc:stravin-gate is an implicit system principal and cannot appear in bypass_actors")
+	}
 	switch actor.ActorType {
-	case ActorTypeOrgRole, ActorTypeTeam, ActorTypeUser, ActorTypeApp:
+	case ActorTypeOrgRole:
+		if roleRank(actorRef) == 0 {
+			return fmt.Errorf("invalid role %q for org_role bypass actor", actorRef)
+		}
 	case ActorTypeRepoRole:
 		// ADR-0007 §3.1: repo_role actors are only valid on repository-scoped rulesets.
 		if scopeType != ScopeTypeRepo {
 			return errors.New("repo_role bypass actor is forbidden on org-scoped rulesets")
 		}
+		if roleRank(actorRef) == 0 {
+			return fmt.Errorf("invalid role %q for repo_role bypass actor", actorRef)
+		}
+	case ActorTypeTeam, ActorTypeUser, ActorTypeApp:
 	default:
 		return fmt.Errorf("invalid actor_type %q", actor.ActorType)
-	}
-	if strings.TrimSpace(actor.ActorRef) == "" {
-		return errors.New("empty actor_ref")
 	}
 	switch actor.BypassMode {
 	case BypassModeAlways, BypassModePullRequestOnly:
@@ -280,8 +297,12 @@ func validateBypassActor(scopeType string, actor BypassActor) error {
 		if actor.ActorType != ActorTypeApp {
 			return errors.New("exempt bypass_mode is allowed only for app actors")
 		}
-		if strings.TrimSpace(actor.ExemptReason) == "" {
+		exemptReason := strings.TrimSpace(actor.ExemptReason)
+		if exemptReason == "" {
 			return errors.New("exempt bypass_mode requires non-empty exempt_reason")
+		}
+		if utf8.RuneCountInString(exemptReason) > MaxBypassReasonLen {
+			return fmt.Errorf("exempt_reason exceeds maximum length of %d characters", MaxBypassReasonLen)
 		}
 	default:
 		return fmt.Errorf("invalid bypass_mode %q", actor.BypassMode)

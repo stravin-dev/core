@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"unicode/utf8"
 
 	"stravin.dev/core/internal/hooks/wasm"
 	"stravin.dev/core/internal/storage/ddb"
@@ -187,7 +188,7 @@ func (e *Evaluator) evaluatePushRuleset(
 			recordPass(scope, rs, cr, "", result)
 			continue
 		}
-		recordFailureOrBypass(scope, rs, cr, "", v.Message, req.Principal, bypassReason, result)
+		recordFailureOrBypass(scope, req.AncestorOrgIDs, rs, cr, "", v.Message, req.Principal, bypassReason, result)
 	}
 	return nil
 }
@@ -281,7 +282,7 @@ func (e *Evaluator) evaluateRefRuleset(
 			recordPass(scope, rs, cr, upd.Ref, result)
 			continue
 		}
-		recordFailureOrBypass(scope, rs, cr, upd.Ref, msg, req.Principal, bypassReason, result)
+		recordFailureOrBypass(scope, req.AncestorOrgIDs, rs, cr, upd.Ref, msg, req.Principal, bypassReason, result)
 	}
 	return nil
 }
@@ -407,6 +408,7 @@ func recordPass(scope ScopeKey, rs *compiledRuleset, cr compiledRule, ref string
 
 func recordFailureOrBypass(
 	scope ScopeKey,
+	ancestorOrgIDs []string,
 	rs *compiledRuleset,
 	cr compiledRule,
 	ref, msg string,
@@ -431,7 +433,8 @@ func recordFailureOrBypass(
 		return
 	}
 
-	if actor, mode, reason, ok := matchDirectPushBypass(cr, rs, scope, principal, bypassReason); ok {
+	actor, mode, reason, denialHint, ok := matchDirectPushBypass(cr, rs, scope, ancestorOrgIDs, principal, bypassReason)
+	if ok {
 		resCode := RuleResultBypassed
 		if mode == BypassModeExempt {
 			resCode = RuleResultExempt
@@ -455,10 +458,14 @@ func recordFailureOrBypass(
 		return
 	}
 
+	failMsg := msg
+	if denialHint != "" {
+		failMsg = msg + "; " + denialHint
+	}
 	result.Allowed = false
 	if result.RejectedBy == "" {
 		result.RejectedBy = fmt.Sprintf("%s/%s", rs.raw.RulesetID, cr.raw.RuleID)
-		result.Message = msg
+		result.Message = failMsg
 	}
 	result.RuleOutcomes = append(result.RuleOutcomes, RuleOutcome{
 		ScopeType:     scope.ScopeType,
@@ -470,7 +477,7 @@ func recordFailureOrBypass(
 		RuleType:      cr.raw.Type,
 		Ref:           ref,
 		Result:        RuleResultFail,
-		Message:       msg,
+		Message:       failMsg,
 	})
 }
 
@@ -478,49 +485,64 @@ func matchDirectPushBypass(
 	cr compiledRule,
 	rs *compiledRuleset,
 	scope ScopeKey,
+	ancestorOrgIDs []string,
 	principal PrincipalClaims,
 	bypassReason string,
-) (BypassActor, string, string, bool) {
-	if len(cr.effectiveBypassActors) == 0 || strings.TrimSpace(principal.ActorID) == "" {
-		return BypassActor{}, "", "", false
+) (BypassActor, string, string, string, bool) {
+	actorID := strings.TrimSpace(principal.ActorID)
+	actorKind := strings.ToLower(strings.TrimSpace(principal.ActorKind))
+	if len(cr.effectiveBypassActors) == 0 || actorID == "" {
+		return BypassActor{}, "", "", "", false
+	}
+	// ADR-0007 §0.1 & §3.1: service principals (including svc:stravin-gate) never bypass rules.
+	if strings.EqualFold(actorID, ServiceActorGate) || actorKind == "service" {
+		return BypassActor{}, "", "", "", false
 	}
 
+	var denialHint string
+	reasonRunes := utf8.RuneCountInString(bypassReason)
+
 	for _, actor := range cr.effectiveBypassActors {
-		// pull_request_only actors are always blocked on Core push/ref-write paths (ADR-0007 §3.2).
-		if actor.BypassMode == BypassModePullRequestOnly {
+		if strings.EqualFold(strings.TrimSpace(actor.ActorRef), ServiceActorGate) {
 			continue
 		}
-		if !principalMatchesActor(scope, principal, actor) {
+		if !principalMatchesActor(scope, ancestorOrgIDs, principal, actor) {
+			continue
+		}
+		// pull_request_only actors are always blocked on Core push/ref-write paths (ADR-0007 §3.2).
+		if actor.BypassMode == BypassModePullRequestOnly {
+			if denialHint == "" {
+				denialHint = "pull_request_only bypass is not permitted on direct ref writes"
+			}
 			continue
 		}
 		if actor.BypassMode == BypassModeExempt {
-			if actor.ActorType == ActorTypeApp && principal.ActorKind == ActorTypeApp {
-				return actor, BypassModeExempt, actor.ExemptReason, true
+			exemptReason := strings.TrimSpace(actor.ExemptReason)
+			if actor.ActorType == ActorTypeApp && actorKind == ActorTypeApp && exemptReason != "" {
+				return actor, BypassModeExempt, exemptReason, "", true
 			}
 			continue
 		}
 		if actor.BypassMode == BypassModeAlways {
-			if rs.requireBypassReason && (bypassReason == "" || len(bypassReason) > MaxBypassReasonLen) {
+			if reasonRunes > MaxBypassReasonLen {
+				denialHint = fmt.Sprintf("bypass-reason exceeds maximum length of %d characters", MaxBypassReasonLen)
 				continue
 			}
-			return actor, BypassModeAlways, bypassReason, true
+			if rs.requireBypassReason && bypassReason == "" {
+				denialHint = `push bypass requires -o bypass-reason="..."`
+				continue
+			}
+			return actor, BypassModeAlways, bypassReason, "", true
 		}
 	}
-	return BypassActor{}, "", "", false
+	return BypassActor{}, "", "", denialHint, false
 }
 
-func principalMatchesActor(scope ScopeKey, p PrincipalClaims, actor BypassActor) bool {
+func principalMatchesActor(scope ScopeKey, ancestorOrgIDs []string, p PrincipalClaims, actor BypassActor) bool {
+	actorKind := strings.ToLower(strings.TrimSpace(p.ActorKind))
 	switch actor.ActorType {
 	case ActorTypeOrgRole:
-		if scope.ScopeType != ScopeTypeOrg {
-			return false
-		}
-		for _, r := range p.OrgRoles {
-			if r.OrgID == scope.ScopeID && roleAtLeast(r.Role, actor.ActorRef) {
-				return true
-			}
-		}
-		return false
+		return orgRoleMatchesScope(scope, ancestorOrgIDs, p.OrgRoles, actor.ActorRef)
 	case ActorTypeRepoRole:
 		if scope.ScopeType != ScopeTypeRepo {
 			return false
@@ -539,12 +561,50 @@ func principalMatchesActor(scope ScopeKey, p PrincipalClaims, actor BypassActor)
 		return false
 	case ActorTypeUser:
 		// Agents acting on_behalf_of a human never inherit that human's bypass authority.
-		return p.ActorKind == "human" && p.ActorID == actor.ActorRef
+		return actorKind == "human" && p.ActorID == actor.ActorRef
 	case ActorTypeApp:
-		return p.ActorKind == ActorTypeApp && p.ActorID == actor.ActorRef
+		return actorKind == ActorTypeApp && p.ActorID == actor.ActorRef
 	default:
 		return false
 	}
+}
+
+// orgRoleMatchesScope enforces ADR-0007 §3.1: org_role matches ONLY the ruleset's
+// owning org or its ancestors (never descendant sub-orgs or unrelated orgs).
+// On a repository-scoped ruleset, the owning org is the repository's direct org.
+func orgRoleMatchesScope(scope ScopeKey, ancestorOrgIDs []string, orgRoles []OrgRoleClaim, requiredRole string) bool {
+	if len(ancestorOrgIDs) == 0 || len(orgRoles) == 0 {
+		return false
+	}
+	owningIdx := -1
+	switch scope.ScopeType {
+	case ScopeTypeOrg:
+		for i, orgID := range ancestorOrgIDs {
+			if strings.TrimSpace(orgID) == scope.ScopeID {
+				owningIdx = i
+				break
+			}
+		}
+	case ScopeTypeRepo:
+		owningIdx = len(ancestorOrgIDs) - 1
+	default:
+		return false
+	}
+	if owningIdx < 0 {
+		return false
+	}
+	allowedOrgs := ancestorOrgIDs[:owningIdx+1]
+	for _, claim := range orgRoles {
+		if !roleAtLeast(claim.Role, requiredRole) {
+			continue
+		}
+		for _, allowed := range allowedOrgs {
+			if strings.TrimSpace(allowed) == claim.OrgID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func roleAtLeast(actual, required string) bool {
