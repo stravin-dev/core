@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -1342,7 +1343,9 @@ func resolveAuthorizedRepoKey(ctx context.Context, reqTenantID, reqRepoID string
 		return tenant.RepoKey{}, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if ctxKey, ok := tenant.RepoKeyFromContext(ctx); ok {
-		if ctxKey != rk {
+		tenantMatch := subtle.ConstantTimeCompare([]byte(ctxKey.TenantID), []byte(rk.TenantID)) == 1
+		repoMatch := subtle.ConstantTimeCompare([]byte(ctxKey.RepoID), []byte(rk.RepoID)) == 1
+		if !tenantMatch || !repoMatch {
 			return tenant.RepoKey{}, status.Error(codes.PermissionDenied, "gitdata: request tenant/repo does not match authorized context")
 		}
 	}

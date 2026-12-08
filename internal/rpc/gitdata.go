@@ -39,11 +39,35 @@ const (
 	GitDataListChangedPathsMethod = "/" + GitDataServiceName + "/ListChangedPaths"
 	// GitDataCreateCommitAndUpdateRefMethod is the full gRPC method path for CreateCommitAndUpdateRef.
 	GitDataCreateCommitAndUpdateRefMethod = "/" + GitDataServiceName + "/CreateCommitAndUpdateRef"
+	// GitDataBatchGetBlobsMethod is the full gRPC method path for BatchGetBlobs.
+	GitDataBatchGetBlobsMethod = "/" + GitDataServiceName + "/BatchGetBlobs"
+	// GitDataBatchGetTreesMethod is the full gRPC method path for BatchGetTrees.
+	GitDataBatchGetTreesMethod = "/" + GitDataServiceName + "/BatchGetTrees"
+	// GitDataBatchStatMethod is the full gRPC method path for BatchStat.
+	GitDataBatchStatMethod = "/" + GitDataServiceName + "/BatchStat"
 	// GitDataCodecName is the registered gRPC codec name for GitData JSON messages.
 	GitDataCodecName = "stravin-gitdata"
 
 	// HeaderActorID carries the optional end-user/agent actor ID for audit trails.
 	HeaderActorID = "x-stravin-actor-id"
+
+	// MaxBatchGetBlobsOIDs is the hard per-request OID cap for BatchGetBlobs.
+	MaxBatchGetBlobsOIDs = 256
+	// DefaultBatchGetBlobsMaxBytes is the default total blob byte cap per BatchGetBlobs response.
+	// Sized at 2 MiB so base64-encoded JSON responses fit safely under gRPC's 4 MiB default limit.
+	DefaultBatchGetBlobsMaxBytes = 2 << 20
+	// MaxBatchGetBlobsMaxBytes is the hard ceiling on MaxTotalBytes for BatchGetBlobs.
+	MaxBatchGetBlobsMaxBytes = 2 << 20
+
+	// MaxBatchGetTreesOIDs is the hard per-request OID cap for BatchGetTrees.
+	MaxBatchGetTreesOIDs = 256
+	// DefaultBatchGetTreesMaxBytes is the default total response byte cap for BatchGetTrees.
+	DefaultBatchGetTreesMaxBytes = 2 << 20
+	// MaxBatchGetTreesMaxBytes is the hard ceiling on MaxTotalBytes for BatchGetTrees.
+	MaxBatchGetTreesMaxBytes = 2 << 20
+
+	// MaxBatchStatOIDs is the hard per-request OID cap for BatchStat.
+	MaxBatchStatOIDs = 1024
 )
 
 func init() {
@@ -370,6 +394,71 @@ type CreateCommitAndUpdateRefResponse struct {
 	PreviousOldOID string `json:"previous_old_oid"`
 }
 
+// BatchGetBlobsRequest requests raw bytes for multiple blob OIDs in a single RPC.
+type BatchGetBlobsRequest struct {
+	TenantID      string   `json:"tenant_id"`
+	RepoID        string   `json:"repo_id"`
+	BlobOIDs      []string `json:"blob_oids"`
+	MaxTotalBytes uint64   `json:"max_total_bytes,omitempty"`
+}
+
+// BatchBlobEntry holds the resolved blob payload or miss/type error for a single requested OID.
+type BatchBlobEntry struct {
+	OID       string `json:"oid"`
+	Found     bool   `json:"found"`
+	SizeBytes uint64 `json:"size_bytes,omitempty"`
+	Data      []byte `json:"data,omitempty"`
+	Error     string `json:"error,omitempty"` // "not_found" | "not_a_blob"
+}
+
+// BatchGetBlobsResponse returns resolved blobs in request order with total payload byte count.
+type BatchGetBlobsResponse struct {
+	Blobs      []BatchBlobEntry `json:"blobs"`
+	TotalBytes uint64           `json:"total_bytes"`
+}
+
+// BatchGetTreesRequest requests parsed tree entries for multiple tree OIDs in a single RPC.
+type BatchGetTreesRequest struct {
+	TenantID      string   `json:"tenant_id"`
+	RepoID        string   `json:"repo_id"`
+	TreeOIDs      []string `json:"tree_oids"`
+	MaxTotalBytes uint64   `json:"max_total_bytes,omitempty"`
+}
+
+// BatchTreeEntry holds the resolved tree entries or miss/type error for a single requested OID.
+type BatchTreeEntry struct {
+	OID     string      `json:"oid"`
+	Found   bool        `json:"found"`
+	Entries []TreeEntry `json:"entries,omitempty"`
+	Error   string      `json:"error,omitempty"` // "not_found" | "not_a_tree"
+}
+
+// BatchGetTreesResponse returns resolved trees in request order with total accounted byte count.
+type BatchGetTreesResponse struct {
+	Trees      []BatchTreeEntry `json:"trees"`
+	TotalBytes uint64           `json:"total_bytes"`
+}
+
+// BatchStatRequest requests existence, type, and uncompressed size for multiple object OIDs.
+type BatchStatRequest struct {
+	TenantID string   `json:"tenant_id"`
+	RepoID   string   `json:"repo_id"`
+	OIDs     []string `json:"oids"`
+}
+
+// BatchStatEntry holds metadata for a single requested OID.
+type BatchStatEntry struct {
+	OID       string `json:"oid"`
+	Found     bool   `json:"found"`
+	Type      string `json:"type,omitempty"` // "blob" | "tree" | "commit" | "tag"
+	SizeBytes uint64 `json:"size_bytes,omitempty"`
+}
+
+// BatchStatResponse returns object metadata in request order.
+type BatchStatResponse struct {
+	Entries []BatchStatEntry `json:"entries"`
+}
+
 // GitDataBlobStream is the server-side stream for GetBlob responses.
 type GitDataBlobStream interface {
 	Send(*BlobChunk) error
@@ -394,6 +483,9 @@ type GitDataHandler interface {
 	DeleteRef(ctx context.Context, req *DeleteRefRequest) (*DeleteRefResponse, error)
 	ListChangedPaths(ctx context.Context, req *ListChangedPathsRequest, stream GitDataChangedPathsStream) error
 	CreateCommitAndUpdateRef(ctx context.Context, req *CreateCommitAndUpdateRefRequest) (*CreateCommitAndUpdateRefResponse, error)
+	BatchGetBlobs(ctx context.Context, req *BatchGetBlobsRequest) (*BatchGetBlobsResponse, error)
+	BatchGetTrees(ctx context.Context, req *BatchGetTreesRequest) (*BatchGetTreesResponse, error)
+	BatchStat(ctx context.Context, req *BatchStatRequest) (*BatchStatResponse, error)
 }
 
 // GitDataClient invokes GitData RPCs on stravin-node.
@@ -408,6 +500,9 @@ type GitDataClient interface {
 	DeleteRef(ctx context.Context, req *DeleteRefRequest, opts ...grpc.CallOption) (*DeleteRefResponse, error)
 	ListChangedPaths(ctx context.Context, req *ListChangedPathsRequest, opts ...grpc.CallOption) (GitDataChangedPathsClientStream, error)
 	CreateCommitAndUpdateRef(ctx context.Context, req *CreateCommitAndUpdateRefRequest, opts ...grpc.CallOption) (*CreateCommitAndUpdateRefResponse, error)
+	BatchGetBlobs(ctx context.Context, req *BatchGetBlobsRequest, opts ...grpc.CallOption) (*BatchGetBlobsResponse, error)
+	BatchGetTrees(ctx context.Context, req *BatchGetTreesRequest, opts ...grpc.CallOption) (*BatchGetTreesResponse, error)
+	BatchStat(ctx context.Context, req *BatchStatRequest, opts ...grpc.CallOption) (*BatchStatResponse, error)
 }
 
 // ActorIDFromContext returns the trimmed x-stravin-actor-id incoming metadata header, if present.
@@ -559,6 +654,18 @@ func RegisterGitDataServer(s grpc.ServiceRegistrar, h GitDataHandler) {
 			{
 				MethodName: "CreateCommitAndUpdateRef",
 				Handler:    gitDataCreateCommitAndUpdateRefHandler,
+			},
+			{
+				MethodName: "BatchGetBlobs",
+				Handler:    gitDataBatchGetBlobsHandler,
+			},
+			{
+				MethodName: "BatchGetTrees",
+				Handler:    gitDataBatchGetTreesHandler,
+			},
+			{
+				MethodName: "BatchStat",
+				Handler:    gitDataBatchStatHandler,
 			},
 		},
 		Streams: []grpc.StreamDesc{
@@ -758,6 +865,75 @@ func gitDataCreateCommitAndUpdateRefHandler(srv any, ctx context.Context, dec fu
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
 		FullMethod: GitDataCreateCommitAndUpdateRefMethod,
+	}
+	return interceptor(ctx, in, info, invoke)
+}
+
+func gitDataBatchGetBlobsHandler(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+	in := new(BatchGetBlobsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	invoke := func(callCtx context.Context, req any) (any, error) {
+		r := req.(*BatchGetBlobsRequest)
+		authedCtx, _, err := AuthorizeGitDataContext(callCtx, r.TenantID, r.RepoID)
+		if err != nil {
+			return nil, err
+		}
+		return srv.(GitDataHandler).BatchGetBlobs(authedCtx, r)
+	}
+	if interceptor == nil {
+		return invoke(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: GitDataBatchGetBlobsMethod,
+	}
+	return interceptor(ctx, in, info, invoke)
+}
+
+func gitDataBatchGetTreesHandler(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+	in := new(BatchGetTreesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	invoke := func(callCtx context.Context, req any) (any, error) {
+		r := req.(*BatchGetTreesRequest)
+		authedCtx, _, err := AuthorizeGitDataContext(callCtx, r.TenantID, r.RepoID)
+		if err != nil {
+			return nil, err
+		}
+		return srv.(GitDataHandler).BatchGetTrees(authedCtx, r)
+	}
+	if interceptor == nil {
+		return invoke(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: GitDataBatchGetTreesMethod,
+	}
+	return interceptor(ctx, in, info, invoke)
+}
+
+func gitDataBatchStatHandler(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+	in := new(BatchStatRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	invoke := func(callCtx context.Context, req any) (any, error) {
+		r := req.(*BatchStatRequest)
+		authedCtx, _, err := AuthorizeGitDataContext(callCtx, r.TenantID, r.RepoID)
+		if err != nil {
+			return nil, err
+		}
+		return srv.(GitDataHandler).BatchStat(authedCtx, r)
+	}
+	if interceptor == nil {
+		return invoke(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: GitDataBatchStatMethod,
 	}
 	return interceptor(ctx, in, info, invoke)
 }
@@ -978,6 +1154,54 @@ func (c *grpcGitDataClient) CreateCommitAndUpdateRef(ctx context.Context, req *C
 	out := new(CreateCommitAndUpdateRefResponse)
 	callOpts := append([]grpc.CallOption{grpc.ForceCodec(GitDataCodec())}, opts...)
 	if err := c.cc.Invoke(outCtx, GitDataCreateCommitAndUpdateRefMethod, req, out, callOpts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *grpcGitDataClient) BatchGetBlobs(ctx context.Context, req *BatchGetBlobsRequest, opts ...grpc.CallOption) (*BatchGetBlobsResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "rpc: BatchGetBlobs request is nil")
+	}
+	outCtx, err := ensureGitDataOutgoingMetadata(ctx, req.TenantID, req.RepoID)
+	if err != nil {
+		return nil, err
+	}
+	out := new(BatchGetBlobsResponse)
+	callOpts := append([]grpc.CallOption{grpc.ForceCodec(GitDataCodec())}, opts...)
+	if err := c.cc.Invoke(outCtx, GitDataBatchGetBlobsMethod, req, out, callOpts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *grpcGitDataClient) BatchGetTrees(ctx context.Context, req *BatchGetTreesRequest, opts ...grpc.CallOption) (*BatchGetTreesResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "rpc: BatchGetTrees request is nil")
+	}
+	outCtx, err := ensureGitDataOutgoingMetadata(ctx, req.TenantID, req.RepoID)
+	if err != nil {
+		return nil, err
+	}
+	out := new(BatchGetTreesResponse)
+	callOpts := append([]grpc.CallOption{grpc.ForceCodec(GitDataCodec())}, opts...)
+	if err := c.cc.Invoke(outCtx, GitDataBatchGetTreesMethod, req, out, callOpts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *grpcGitDataClient) BatchStat(ctx context.Context, req *BatchStatRequest, opts ...grpc.CallOption) (*BatchStatResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "rpc: BatchStat request is nil")
+	}
+	outCtx, err := ensureGitDataOutgoingMetadata(ctx, req.TenantID, req.RepoID)
+	if err != nil {
+		return nil, err
+	}
+	out := new(BatchStatResponse)
+	callOpts := append([]grpc.CallOption{grpc.ForceCodec(GitDataCodec())}, opts...)
+	if err := c.cc.Invoke(outCtx, GitDataBatchStatMethod, req, out, callOpts...); err != nil {
 		return nil, err
 	}
 	return out, nil
