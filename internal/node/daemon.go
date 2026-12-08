@@ -274,6 +274,7 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 	if err != nil {
 		return fmt.Errorf("node: init nvme cache: %w", err)
 	}
+	defer func() { _ = nvmeCache.Close() }()
 
 	metrics := NewMetrics(tp, string(cfg.Region))
 	refresher, err := NewLeaseRefresher(LeaseRefresherConfig{
