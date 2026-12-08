@@ -1,3 +1,11 @@
+# [1.34.0](https://github.com/stravin-dev/core/compare/v1.33.0...v1.34.0) (2026-12-08)
+
+
+### Features
+
+* **cache,node:** add priority elevation for coalesced NVMe materialization flights ([139cd17](https://github.com/stravin-dev/core/commit/139cd176d013247c67fdd21367a247e9c2e2776b))
+* **cache,node:** add priority elevation for coalesced NVMe materialization flights ([#250](https://github.com/stravin-dev/core/issues/250)) ([1b60df7](https://github.com/stravin-dev/core/commit/1b60df7ba3fd8cd1b13485fc32701c1308ee5927))
+
 # [1.33.0](https://github.com/stravin-dev/core/compare/v1.32.1...v1.33.0) (2026-12-08)
 
 
