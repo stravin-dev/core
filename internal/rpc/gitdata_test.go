@@ -209,6 +209,63 @@ func (h *fakeGitDataHandler) CreateCommitAndUpdateRef(ctx context.Context, req *
 	}, nil
 }
 
+func (h *fakeGitDataHandler) BatchGetBlobs(ctx context.Context, req *rpc.BatchGetBlobsRequest) (*rpc.BatchGetBlobsResponse, error) {
+	rk, err := tenant.RequireRepoKey(ctx)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	h.gotRepoKey = rk
+	blobs := make([]rpc.BatchBlobEntry, len(req.BlobOIDs))
+	var total uint64
+	for i, oid := range req.BlobOIDs {
+		blobs[i] = rpc.BatchBlobEntry{
+			OID:       oid,
+			Found:     true,
+			SizeBytes: uint64(len(h.blobData)),
+			Data:      h.blobData,
+		}
+		total += uint64(len(h.blobData))
+	}
+	return &rpc.BatchGetBlobsResponse{Blobs: blobs, TotalBytes: total}, nil
+}
+
+func (h *fakeGitDataHandler) BatchGetTrees(ctx context.Context, req *rpc.BatchGetTreesRequest) (*rpc.BatchGetTreesResponse, error) {
+	rk, err := tenant.RequireRepoKey(ctx)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	h.gotRepoKey = rk
+	trees := make([]rpc.BatchTreeEntry, len(req.TreeOIDs))
+	for i, oid := range req.TreeOIDs {
+		trees[i] = rpc.BatchTreeEntry{
+			OID:   oid,
+			Found: true,
+			Entries: []rpc.TreeEntry{
+				{Name: "README.md", Path: "README.md", Mode: "100644", Type: "blob", OID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SizeBytes: 12},
+			},
+		}
+	}
+	return &rpc.BatchGetTreesResponse{Trees: trees, TotalBytes: uint64(len(trees) * 64)}, nil
+}
+
+func (h *fakeGitDataHandler) BatchStat(ctx context.Context, req *rpc.BatchStatRequest) (*rpc.BatchStatResponse, error) {
+	rk, err := tenant.RequireRepoKey(ctx)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	h.gotRepoKey = rk
+	entries := make([]rpc.BatchStatEntry, len(req.OIDs))
+	for i, oid := range req.OIDs {
+		entries[i] = rpc.BatchStatEntry{
+			OID:       oid,
+			Found:     true,
+			Type:      "blob",
+			SizeBytes: uint64(len(h.blobData)),
+		}
+	}
+	return &rpc.BatchStatResponse{Entries: entries}, nil
+}
+
 func startGitDataTestServer(t *testing.T, handler rpc.GitDataHandler, opts ...grpc.ServerOption) (rpc.GitDataClient, *grpc.ClientConn) {
 	t.Helper()
 	lis := bufconn.Listen(1024 * 1024)
@@ -516,5 +573,79 @@ func TestUnaryAuthInterceptor_EnforcesInternalToken(t *testing.T) {
 	}
 	if len(resp.Entries) != 1 {
 		t.Fatalf("entries = %d, want 1", len(resp.Entries))
+	}
+}
+
+func TestGitDataBatchRoundTripAndTenantIsolation(t *testing.T) {
+	handler := &fakeGitDataHandler{blobData: []byte("batch payload")}
+	client, cc := startGitDataTestServer(t, handler)
+	ctx := context.Background()
+
+	oid1 := "1111111111111111111111111111111111111111"
+	oid2 := "2222222222222222222222222222222222222222"
+
+	blobsResp, err := client.BatchGetBlobs(ctx, &rpc.BatchGetBlobsRequest{
+		TenantID: "acme",
+		RepoID:   "core",
+		BlobOIDs: []string{oid1, oid2},
+	})
+	if err != nil {
+		t.Fatalf("BatchGetBlobs: %v", err)
+	}
+	if len(blobsResp.Blobs) != 2 || string(blobsResp.Blobs[0].Data) != "batch payload" {
+		t.Fatalf("unexpected BatchGetBlobs response: %+v", blobsResp)
+	}
+
+	treesResp, err := client.BatchGetTrees(ctx, &rpc.BatchGetTreesRequest{
+		TenantID: "acme",
+		RepoID:   "core",
+		TreeOIDs: []string{oid1},
+	})
+	if err != nil {
+		t.Fatalf("BatchGetTrees: %v", err)
+	}
+	if len(treesResp.Trees) != 1 || len(treesResp.Trees[0].Entries) != 1 {
+		t.Fatalf("unexpected BatchGetTrees response: %+v", treesResp)
+	}
+
+	statResp, err := client.BatchStat(ctx, &rpc.BatchStatRequest{
+		TenantID: "acme",
+		RepoID:   "core",
+		OIDs:     []string{oid1, oid2},
+	})
+	if err != nil {
+		t.Fatalf("BatchStat: %v", err)
+	}
+	if len(statResp.Entries) != 2 || statResp.Entries[0].Type != "blob" {
+		t.Fatalf("unexpected BatchStat response: %+v", statResp)
+	}
+
+	// Cross-tenant metadata mismatch must fail closed with PermissionDenied on all three RPCs.
+	wrongTenantCtx := metadata.AppendToOutgoingContext(ctx,
+		rpc.HeaderTenantID, "evil-tenant",
+		rpc.HeaderRepoID, "core",
+	)
+	if _, err := client.BatchGetBlobs(wrongTenantCtx, &rpc.BatchGetBlobsRequest{TenantID: "acme", RepoID: "core", BlobOIDs: []string{oid1}}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("BatchGetBlobs cross-tenant code = %v, want PermissionDenied", status.Code(err))
+	}
+	if _, err := client.BatchGetTrees(wrongTenantCtx, &rpc.BatchGetTreesRequest{TenantID: "acme", RepoID: "core", TreeOIDs: []string{oid1}}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("BatchGetTrees cross-tenant code = %v, want PermissionDenied", status.Code(err))
+	}
+	if _, err := client.BatchStat(wrongTenantCtx, &rpc.BatchStatRequest{TenantID: "acme", RepoID: "core", OIDs: []string{oid1}}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("BatchStat cross-tenant code = %v, want PermissionDenied", status.Code(err))
+	}
+
+	// Missing metadata must fail closed with InvalidArgument on raw invoke.
+	blobOut := new(rpc.BatchGetBlobsResponse)
+	if err := cc.Invoke(ctx, rpc.GitDataBatchGetBlobsMethod, &rpc.BatchGetBlobsRequest{TenantID: "acme", RepoID: "core"}, blobOut, grpc.ForceCodec(rpc.GitDataCodec())); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("BatchGetBlobs missing metadata code = %v, want InvalidArgument", status.Code(err))
+	}
+	treeOut := new(rpc.BatchGetTreesResponse)
+	if err := cc.Invoke(ctx, rpc.GitDataBatchGetTreesMethod, &rpc.BatchGetTreesRequest{TenantID: "acme", RepoID: "core"}, treeOut, grpc.ForceCodec(rpc.GitDataCodec())); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("BatchGetTrees missing metadata code = %v, want InvalidArgument", status.Code(err))
+	}
+	statOut := new(rpc.BatchStatResponse)
+	if err := cc.Invoke(ctx, rpc.GitDataBatchStatMethod, &rpc.BatchStatRequest{TenantID: "acme", RepoID: "core"}, statOut, grpc.ForceCodec(rpc.GitDataCodec())); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("BatchStat missing metadata code = %v, want InvalidArgument", status.Code(err))
 	}
 }
