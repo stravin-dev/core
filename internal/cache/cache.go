@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"stravin.dev/core/internal/pack"
 	"stravin.dev/core/internal/telemetry"
@@ -20,6 +21,13 @@ const (
 	dirPerm           = 0o750
 	filePerm          = 0o600
 	maxPackIDLength   = 128
+
+	// DefaultAccessBufferSize is the default bounded capacity of the async
+	// LRU access-hint channel. When full under extreme load, touch hints are
+	// dropped rather than blocking readers.
+	DefaultAccessBufferSize = 4096
+
+	accessDrainBatchSize = 64
 )
 
 // Config configures the warm NVMe bare-repo cache.
@@ -30,6 +38,9 @@ type Config struct {
 	EvictionPolicy    EvictionPolicy
 	PackLimits        pack.Limits
 	Telemetry         *telemetry.Provider
+	// AccessBufferSize sets the bounded capacity of the async LRU access-hint
+	// buffer. Defaults to DefaultAccessBufferSize when <= 0.
+	AccessBufferSize int
 }
 
 // RepoStats reports point-in-time pack, pending-prune, byte, and pin accounting
@@ -61,10 +72,10 @@ type repoEntry struct {
 	pendingPrune map[string]uint64    // superseded packID -> cutoff pruneGen (unlink when no pins <= cutoff)
 	watermarks   map[int]string       // manifest shard -> last_seen_ulid
 	sizeBytes    int64
-	lastAccess   uint64
-	pins         int
-	pruneGen     uint64         // monotonically incremented when new packs are scheduled for pruning
-	pinsByGen    map[uint64]int // generation -> count of active pins acquired at that generation
+	lastAccess   atomic.Uint64
+	activePins   atomic.Int64   // active pins at the current pruneGen (lock-free under c.mu.RLock)
+	pruneGen     uint64         // monotonically incremented when new packs are scheduled for pruning (mutated under c.mu.Lock)
+	oldPinsByGen map[uint64]int // prior generations (< pruneGen) -> count of active pins (mutated under c.mu.Lock)
 	midxValid    bool           // true when on-disk MIDX was built with --stdin-packs at midxGen
 	midxGen      uint64         // pruneGen at which the on-disk MIDX was built (excludes packs with cutoff < midxGen)
 }
@@ -73,11 +84,12 @@ type repoEntry struct {
 // bare repository. While held, eviction and superseded-pack pruning will not
 // delete or unlink files belonging to this repository.
 type RepoHandle struct {
-	cache   *Cache
-	repo    tenant.RepoKey
-	path    string
-	once    sync.Once
-	onClose func()
+	cache  *Cache
+	repo   tenant.RepoKey
+	path   string
+	entry  *repoEntry
+	pinGen uint64
+	once   sync.Once
 }
 
 // Path returns the absolute on-disk path of the materialized bare repository.
@@ -98,8 +110,8 @@ func (h *RepoHandle) BaseResolver() pack.BaseResolver {
 // Release decrements the repository's active reader pin count. It is safe to call multiple times.
 func (h *RepoHandle) Release() {
 	h.once.Do(func() {
-		if h.onClose != nil {
-			h.onClose()
+		if h.cache != nil {
+			h.cache.releasePin(h.repo, h.entry, h.pinGen)
 		}
 	})
 }
@@ -113,8 +125,17 @@ type Cache struct {
 	flights    *repoFlightGroup
 	metrics    *cacheMetrics
 
-	mu          sync.Mutex
-	accessSeq   uint64
+	accessSeq     atomic.Uint64
+	lastQueued    atomic.Pointer[repoEntry]
+	accessCh      chan *repoEntry
+	flushCh       chan chan struct{}
+	stopCh        chan struct{}
+	workerDone    chan struct{}
+	closeOnce     sync.Once
+	closed        atomic.Bool
+	accessDropped atomic.Uint64
+
+	mu          sync.RWMutex
 	totalBytes  int64
 	tenantBytes map[tenant.TenantID]int64
 	repos       map[tenant.RepoKey]*repoEntry
@@ -157,6 +178,11 @@ func New(cfg Config) (*Cache, error) {
 		return nil, fmt.Errorf("create cache root: %w", err)
 	}
 
+	accessBufSize := cfg.AccessBufferSize
+	if accessBufSize <= 0 {
+		accessBufSize = DefaultAccessBufferSize
+	}
+
 	c := &Cache{
 		root:        absRoot,
 		maxBytes:    maxBytes,
@@ -164,6 +190,10 @@ func New(cfg Config) (*Cache, error) {
 		packLimits:  cfg.PackLimits,
 		flights:     newRepoFlightGroup(),
 		metrics:     newCacheMetrics(cfg.Telemetry),
+		accessCh:    make(chan *repoEntry, accessBufSize),
+		flushCh:     make(chan chan struct{}),
+		stopCh:      make(chan struct{}),
+		workerDone:  make(chan struct{}),
 		tenantBytes: make(map[tenant.TenantID]int64),
 		repos:       make(map[tenant.RepoKey]*repoEntry),
 	}
@@ -174,7 +204,40 @@ func New(cfg Config) (*Cache, error) {
 	c.mu.Lock()
 	c.recordPackMetricsLocked()
 	c.mu.Unlock()
+	go c.accessWorker()
 	return c, nil
+}
+
+// Close drains any queued async LRU access hints and stops the background
+// access-accounting goroutine. It is safe to call multiple times.
+func (c *Cache) Close() error {
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		close(c.stopCh)
+	})
+	<-c.workerDone
+	return nil
+}
+
+// FlushAccessHints blocks until all previously enqueued async LRU access hints
+// have been applied to LastAccess timestamps. It is a no-op if the cache is closed.
+func (c *Cache) FlushAccessHints() {
+	done := make(chan struct{})
+	select {
+	case c.flushCh <- done:
+	case <-c.workerDone:
+		return
+	}
+	select {
+	case <-done:
+	case <-c.workerDone:
+	}
+}
+
+// AccessHintsDropped returns the cumulative number of async LRU access hints
+// dropped because the bounded notification buffer was full.
+func (c *Cache) AccessHintsDropped() uint64 {
+	return c.accessDropped.Load()
 }
 
 // RepoPath returns the canonical on-disk bare repository path <root>/t/{tenant_id}/{repo_id}.
@@ -195,11 +258,23 @@ func (c *Cache) Materialize(ctx context.Context, repo tenant.RepoKey, syncFn fun
 	}
 
 	// Ensure entry exists and pin it during materialization so concurrent Evict cannot delete it.
-	c.mu.Lock()
-	entry := c.getOrCreateEntryLocked(repo, repoPath)
-	pinGen := c.acquirePinLocked(entry)
-	c.touchLocked(entry)
-	c.mu.Unlock()
+	var (
+		entry  *repoEntry
+		pinGen uint64
+	)
+	c.mu.RLock()
+	if existing, ok := c.repos[repo]; ok {
+		entry = existing
+		pinGen = c.acquirePin(entry)
+		c.mu.RUnlock()
+	} else {
+		c.mu.RUnlock()
+		c.mu.Lock()
+		entry = c.getOrCreateEntryLocked(repo, repoPath)
+		pinGen = c.acquirePin(entry)
+		c.mu.Unlock()
+	}
+	c.enqueueTouch(entry)
 
 	err = c.flights.Do(ctx, repo, func(flightCtx context.Context) error {
 		// Serialize bare-repo layout initialization inside the per-repo flight so
@@ -214,11 +289,11 @@ func (c *Cache) Materialize(ctx context.Context, repo tenant.RepoKey, syncFn fun
 		return syncFn(flightCtx, repoPath)
 	})
 	if err != nil {
-		c.releasePin(repo, pinGen)
+		c.releasePin(repo, entry, pinGen)
 		return nil, err
 	}
 
-	return c.newHandle(repo, repoPath, pinGen), nil
+	return c.newHandle(repo, repoPath, entry, pinGen), nil
 }
 
 // Pin acquires a reader lease on an existing materialized repository, protecting it
@@ -228,18 +303,19 @@ func (c *Cache) Pin(repo tenant.RepoKey) (*RepoHandle, error) {
 		return nil, err
 	}
 
-	c.mu.Lock()
+	c.mu.RLock()
 	entry, ok := c.repos[repo]
 	if !ok {
-		c.mu.Unlock()
+		c.mu.RUnlock()
 		return nil, fmt.Errorf("%s: %w", repo, ErrRepoNotFound)
 	}
-	pinGen := c.acquirePinLocked(entry)
-	c.touchLocked(entry)
+	pinGen := c.acquirePin(entry)
 	repoPath := entry.path
-	c.mu.Unlock()
+	c.mu.RUnlock()
 
-	return c.newHandle(repo, repoPath, pinGen), nil
+	c.enqueueTouch(entry)
+
+	return c.newHandle(repo, repoPath, entry, pinGen), nil
 }
 
 // InstallPack atomically installs pack-{packID}.pack and pack-{packID}.idx into
@@ -268,6 +344,8 @@ func (c *Cache) InstallPack(repo tenant.RepoKey, packID string, packBytes, idxBy
 
 	newSize := int64(len(packBytes)) + int64(len(idxBytes))
 
+	c.FlushAccessHints()
+
 	c.mu.Lock()
 	entry := c.getOrCreateEntryLocked(repo, repoPath)
 	oldSize := entry.packs[packID]
@@ -278,7 +356,8 @@ func (c *Cache) InstallPack(repo tenant.RepoKey, packID string, packBytes, idxBy
 	entry.sizeBytes += delta
 	c.tenantBytes[repo.TenantID] += delta
 	c.totalBytes += delta
-	c.touchLocked(entry)
+	c.applyTouch(entry)
+	c.lastQueued.Store(entry)
 	c.evictLocked(repo)
 	c.recordPackMetricsLocked()
 	c.mu.Unlock()
@@ -330,6 +409,9 @@ func (c *Cache) PrunePacks(repo tenant.RepoKey, packIDs []string) error {
 	}
 
 	cutoff := entry.pruneGen
+	if curActive := entry.activePins.Swap(0); curActive > 0 {
+		entry.oldPinsByGen[cutoff] += int(curActive)
+	}
 	entry.pruneGen++
 
 	if !hasPinsAtOrBefore(entry, cutoff) {
@@ -356,8 +438,8 @@ func (c *Cache) PrunePacks(repo tenant.RepoKey, packIDs []string) error {
 // prune generation. Callers pass the returned generation to MarkMIDXBuilt after
 // writing a multi-pack-index with --stdin-packs.
 func (c *Cache) ActivePackIdxNames(repo tenant.RepoKey) ([]string, uint64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	entry, ok := c.repos[repo]
 	if !ok {
 		return nil, 0
@@ -398,8 +480,8 @@ func (c *Cache) MarkMIDXBuilt(repo tenant.RepoKey, gen uint64) bool {
 // PendingPruneCount returns the number of superseded packs awaiting prior-generation
 // pin release for repo.
 func (c *Cache) PendingPruneCount(repo tenant.RepoKey) int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	entry, ok := c.repos[repo]
 	if !ok {
 		return 0
@@ -408,8 +490,10 @@ func (c *Cache) PendingPruneCount(repo tenant.RepoKey) int {
 }
 
 // Evict runs the configured EvictionPolicy across all unpinned repositories and
-// returns the list of repositories that were evicted.
+// returns the list of repositories that were evicted. Pending async access hints
+// are flushed first so LRU ordering reflects recent hits deterministically.
 func (c *Cache) Evict() []tenant.RepoKey {
+	c.FlushAccessHints()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.evictLocked(tenant.RepoKey{})
@@ -417,8 +501,8 @@ func (c *Cache) Evict() []tenant.RepoKey {
 
 // HasPack reports whether packID is currently cached for repo (and not pending deletion).
 func (c *Cache) HasPack(repo tenant.RepoKey, packID string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	entry, ok := c.repos[repo]
 	if !ok {
 		return false
@@ -432,8 +516,8 @@ func (c *Cache) HasPack(repo tenant.RepoKey, packID string) bool {
 
 // CachedPackIDs returns a sorted snapshot of active cached pack IDs for repo.
 func (c *Cache) CachedPackIDs(repo tenant.RepoKey) []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	entry, ok := c.repos[repo]
 	if !ok {
 		return nil
@@ -448,8 +532,8 @@ func (c *Cache) CachedPackIDs(repo tenant.RepoKey) []string {
 
 // Watermark returns the last_seen_ulid for manifest shard MS#{shard} of repo, or "".
 func (c *Cache) Watermark(repo tenant.RepoKey, shard int) string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	entry, ok := c.repos[repo]
 	if !ok {
 		return ""
@@ -459,8 +543,8 @@ func (c *Cache) Watermark(repo tenant.RepoKey, shard int) string {
 
 // Watermarks returns a copy of all manifest shard watermarks tracked for repo.
 func (c *Cache) Watermarks(repo tenant.RepoKey) map[int]string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	entry, ok := c.repos[repo]
 	if !ok {
 		return map[int]string{}
@@ -519,8 +603,8 @@ func (c *Cache) BaseResolver(repo tenant.RepoKey) *RepoBaseResolver {
 
 // Stats returns a snapshot of global, per-tenant, and per-repository cache accounting.
 func (c *Cache) Stats() Stats {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	tb := make(map[tenant.TenantID]int64, len(c.tenantBytes))
 	for k, v := range c.tenantBytes {
 		tb[k] = v
@@ -536,7 +620,7 @@ func (c *Cache) Stats() Stats {
 			ActivePacks:  active,
 			PendingPrune: pending,
 			SizeBytes:    entry.sizeBytes,
-			Pins:         entry.pins,
+			Pins:         entry.totalPins(),
 		}
 	}
 	return Stats{
@@ -550,51 +634,76 @@ func (c *Cache) Stats() Stats {
 	}
 }
 
-func (c *Cache) newHandle(repo tenant.RepoKey, repoPath string, pinGen uint64) *RepoHandle {
+func (c *Cache) newHandle(repo tenant.RepoKey, repoPath string, entry *repoEntry, pinGen uint64) *RepoHandle {
 	return &RepoHandle{
-		cache: c,
-		repo:  repo,
-		path:  repoPath,
-		onClose: func() {
-			c.releasePin(repo, pinGen)
-		},
+		cache:  c,
+		repo:   repo,
+		path:   repoPath,
+		entry:  entry,
+		pinGen: pinGen,
 	}
 }
 
-func (c *Cache) acquirePinLocked(entry *repoEntry) uint64 {
+func (c *Cache) acquirePin(entry *repoEntry) uint64 {
 	gen := entry.pruneGen
-	entry.pins++
-	entry.pinsByGen[gen]++
+	entry.activePins.Add(1)
 	return gen
 }
 
-func (c *Cache) releasePin(repo tenant.RepoKey, pinGen uint64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.repos[repo]
-	if !ok || entry.pins == 0 {
+func (c *Cache) releasePin(repo tenant.RepoKey, entry *repoEntry, pinGen uint64) {
+	// Fast path: when releasing a current-generation pin with no superseded
+	// packs awaiting prune, decrement atomically under shared RLock without
+	// acquiring the global exclusive cache lock.
+	c.mu.RLock()
+	if entry != nil && pinGen == entry.pruneGen && len(entry.pendingPrune) == 0 {
+		entry.activePins.Add(-1)
+		c.mu.RUnlock()
 		return
 	}
-	entry.pins--
-	decrementPinGenLocked(entry, pinGen)
-	if c.drainEligiblePrunesLocked(entry) {
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cur, ok := c.repos[repo]
+	if !ok {
+		return
+	}
+	if pinGen == cur.pruneGen {
+		if cur.activePins.Load() > 0 {
+			cur.activePins.Add(-1)
+		}
+	} else {
+		decrementOldPinGenLocked(cur, pinGen)
+	}
+	if c.drainEligiblePrunesLocked(cur) {
 		c.recordPackMetricsLocked()
 	}
 }
 
-func decrementPinGenLocked(entry *repoEntry, gen uint64) {
-	if cnt := entry.pinsByGen[gen]; cnt <= 1 {
-		delete(entry.pinsByGen, gen)
+func (e *repoEntry) totalPins() int {
+	total := int(e.activePins.Load())
+	for _, cnt := range e.oldPinsByGen {
+		total += cnt
+	}
+	return total
+}
+
+func decrementOldPinGenLocked(entry *repoEntry, gen uint64) {
+	if cnt := entry.oldPinsByGen[gen]; cnt <= 1 {
+		delete(entry.oldPinsByGen, gen)
 	} else {
-		entry.pinsByGen[gen] = cnt - 1
+		entry.oldPinsByGen[gen] = cnt - 1
 	}
 }
 
 func hasPinsAtOrBefore(entry *repoEntry, cutoff uint64) bool {
-	for gen, cnt := range entry.pinsByGen {
+	for gen, cnt := range entry.oldPinsByGen {
 		if cnt > 0 && gen <= cutoff {
 			return true
 		}
+	}
+	if entry.pruneGen <= cutoff && entry.activePins.Load() > 0 {
+		return true
 	}
 	return false
 }
@@ -602,12 +711,18 @@ func hasPinsAtOrBefore(entry *repoEntry, cutoff uint64) bool {
 func minActivePinGen(entry *repoEntry) (uint64, bool) {
 	var minGen uint64
 	found := false
-	for gen, cnt := range entry.pinsByGen {
+	for gen, cnt := range entry.oldPinsByGen {
 		if cnt <= 0 {
 			continue
 		}
 		if !found || gen < minGen {
 			minGen = gen
+			found = true
+		}
+	}
+	if entry.activePins.Load() > 0 {
+		if !found || entry.pruneGen < minGen {
+			minGen = entry.pruneGen
 			found = true
 		}
 	}
@@ -669,25 +784,75 @@ func (c *Cache) getOrCreateEntryLocked(repo tenant.RepoKey, repoPath string) *re
 		idxCache:     make(map[string]*pack.Idx),
 		pendingPrune: make(map[string]uint64),
 		watermarks:   make(map[int]string),
-		pinsByGen:    make(map[uint64]int),
+		oldPinsByGen: make(map[uint64]int),
 	}
 	c.repos[repo] = entry
 	return entry
 }
 
-func (c *Cache) touchLocked(entry *repoEntry) {
-	c.accessSeq++
-	entry.lastAccess = c.accessSeq
+func (c *Cache) enqueueTouch(entry *repoEntry) {
+	if c.closed.Load() || c.lastQueued.Load() == entry {
+		return
+	}
+	select {
+	case c.accessCh <- entry:
+		c.lastQueued.Store(entry)
+	default:
+		c.accessDropped.Add(1)
+	}
+}
+
+func (c *Cache) applyTouch(entry *repoEntry) {
+	entry.lastAccess.Store(c.accessSeq.Add(1))
+}
+
+func (c *Cache) accessWorker() {
+	defer close(c.workerDone)
+	for {
+		select {
+		case entry := <-c.accessCh:
+			c.applyTouch(entry)
+			c.drainTouchBatch()
+		case done := <-c.flushCh:
+			c.drainAllTouches()
+			close(done)
+		case <-c.stopCh:
+			c.drainAllTouches()
+			return
+		}
+	}
+}
+
+func (c *Cache) drainTouchBatch() {
+	for i := 0; i < accessDrainBatchSize; i++ {
+		select {
+		case entry := <-c.accessCh:
+			c.applyTouch(entry)
+		default:
+			return
+		}
+	}
+}
+
+func (c *Cache) drainAllTouches() {
+	for {
+		select {
+		case entry := <-c.accessCh:
+			c.applyTouch(entry)
+		default:
+			return
+		}
+	}
 }
 
 func (c *Cache) evictLocked(exclude tenant.RepoKey) []tenant.RepoKey {
 	candidates := make([]EvictionCandidate, 0, len(c.repos))
 	for key, entry := range c.repos {
-		pinned := entry.pins > 0 || key == exclude
+		pinned := entry.totalPins() > 0 || key == exclude
 		candidates = append(candidates, EvictionCandidate{
 			Repo:       key,
 			SizeBytes:  entry.sizeBytes,
-			LastAccess: entry.lastAccess,
+			LastAccess: entry.lastAccess.Load(),
 			Pinned:     pinned,
 		})
 	}
@@ -707,7 +872,7 @@ func (c *Cache) evictLocked(exclude tenant.RepoKey) []tenant.RepoKey {
 	evicted := make([]tenant.RepoKey, 0, len(victims))
 	for _, key := range victims {
 		entry, ok := c.repos[key]
-		if !ok || entry.pins > 0 || key == exclude {
+		if !ok || entry.totalPins() > 0 || key == exclude {
 			continue
 		}
 		if err := os.RemoveAll(entry.path); err != nil {
@@ -778,8 +943,8 @@ func invalidatePackAuxIndexes(packDir string) {
 }
 
 func (c *Cache) getCachedIdx(repo tenant.RepoKey, packID string) (*pack.Idx, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	entry, ok := c.repos[repo]
 	if !ok {
 		return nil, false
@@ -836,7 +1001,7 @@ func (c *Cache) recoverExisting() error {
 
 func (c *Cache) recoverRepo(key tenant.RepoKey, repoPath string) {
 	entry := c.getOrCreateEntryLocked(key, repoPath)
-	c.touchLocked(entry)
+	c.applyTouch(entry)
 
 	if wms, err := loadWatermarks(repoPath); err == nil {
 		entry.watermarks = wms
