@@ -19,6 +19,12 @@ type NodeSelector interface {
 	SelectNode(repo tenant.RepoKey, refShard ...string) (string, error)
 }
 
+// PeerRanker returns candidate stravin-node peers ordered from highest to lowest
+// preference for deterministic connect-time failover.
+type PeerRanker interface {
+	RankNodes(repo tenant.RepoKey, refShard ...string) ([]string, error)
+}
+
 // RendezvousRouter implements deterministic Highest Random Weight (HRW) rendezvous hashing
 // keyed by (tenant_id, repo_id[, ref_shard]) over a set of stravin-node peers.
 type RendezvousRouter struct {
@@ -86,6 +92,47 @@ func (r *RendezvousRouter) SelectNode(repo tenant.RepoKey, refShard ...string) (
 		}
 	}
 	return bestPeer, nil
+}
+
+// RankNodes returns all configured peers ordered by descending HRW weight for
+// (tenant_id, repo_id[, ref_shard]), with lexical tie-breaking matching SelectNode.
+func (r *RendezvousRouter) RankNodes(repo tenant.RepoKey, refShard ...string) ([]string, error) {
+	if err := repo.Validate(); err != nil {
+		return nil, err
+	}
+
+	r.mu.RLock()
+	peers := r.peers
+	r.mu.RUnlock()
+
+	if len(peers) == 0 {
+		return nil, ErrNoPeers
+	}
+
+	shard := ""
+	if len(refShard) > 0 {
+		shard = refShard[0]
+	}
+
+	type weightedPeer struct {
+		peer   string
+		weight uint64
+	}
+	ranked := make([]weightedPeer, len(peers))
+	for i, peer := range peers {
+		ranked[i] = weightedPeer{peer: peer, weight: hrwWeight(peer, repo, shard)}
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].weight != ranked[j].weight {
+			return ranked[i].weight > ranked[j].weight
+		}
+		return ranked[i].peer < ranked[j].peer
+	})
+	out := make([]string, len(ranked))
+	for i, wp := range ranked {
+		out[i] = wp.peer
+	}
+	return out, nil
 }
 
 func hrwWeight(peer string, repo tenant.RepoKey, refShard string) uint64 {

@@ -260,6 +260,7 @@ func ServerOptions(cfg TransportConfig) ([]grpc.ServerOption, error) {
 		grpc.InitialWindowSize(DefaultInitialWindowSize),
 		grpc.InitialConnWindowSize(DefaultInitialConnWindowSize),
 	)
+	opts = append(opts, ServerKeepaliveOptions()...)
 
 	return opts, nil
 }
@@ -299,6 +300,7 @@ func ClientDialOptions(cfg TransportConfig) ([]grpc.DialOption, error) {
 	opts = append(opts,
 		grpc.WithInitialWindowSize(DefaultInitialWindowSize),
 		grpc.WithInitialConnWindowSize(DefaultInitialConnWindowSize),
+		ClientKeepaliveDialOption(),
 	)
 
 	return opts, nil

@@ -19,6 +19,8 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"google.golang.org/grpc"
+	grpchealth "google.golang.org/grpc/health"
+	"google.golang.org/grpc/health/grpc_health_v1"
 
 	"stravin.dev/core/internal/admin"
 	"stravin.dev/core/internal/cache"
@@ -471,6 +473,11 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 		}
 	}
 
+	probes := cfg.Probes
+	if probes == nil {
+		probes = health.New("stravin-node", health.WithMetadata("region", string(cfg.Region)))
+	}
+
 	nodeSrv, err := NewServer(ServerConfig{
 		Materializer:           materializer,
 		GitExecutor:            gitExec,
@@ -483,6 +490,7 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 		Region:                 string(cfg.Region),
 		MaxUploadPacks:         cfg.MaxUploadPacks,
 		UploadPackQueueTimeout: cfg.UploadPackQueueTimeout,
+		Probes:                 probes,
 	})
 	if err != nil {
 		return fmt.Errorf("node: init server: %w", err)
@@ -541,15 +549,14 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 	}
 
 	grpcSrv := grpc.NewServer(grpcOpts...)
+	grpcHealth := grpchealth.NewServer()
+	grpcHealth.SetServingStatus("", grpc_health_v1.HealthCheckResponse_NOT_SERVING)
+	grpcHealth.SetServingStatus(rpc.ServiceName, grpc_health_v1.HealthCheckResponse_NOT_SERVING)
+	grpc_health_v1.RegisterHealthServer(grpcSrv, grpcHealth)
 	rpc.RegisterGitWireServer(grpcSrv, nodeSrv)
 	rpc.RegisterGitDataServer(grpcSrv, gitDataSrv)
 	rpc.RegisterGateOpsServer(grpcSrv, gateOpsSrv)
 	rpc.RegisterAdminServer(grpcSrv, adminGRPC, cfg.AdminToken)
-
-	probes := cfg.Probes
-	if probes == nil {
-		probes = health.New("stravin-node", health.WithMetadata("region", string(cfg.Region)))
-	}
 
 	mux := http.NewServeMux()
 	probes.Register(mux)
@@ -573,6 +580,8 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 
 	probes.MarkStarted()
 	probes.MarkReady()
+	grpcHealth.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+	grpcHealth.SetServingStatus(rpc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
 
 	logger.Info("stravin-node listening",
 		"grpc_addr", grpcLn.Addr().String(),
@@ -603,6 +612,7 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 	select {
 	case err := <-errCh:
 		probes.SetDraining()
+		grpcHealth.Shutdown()
 		grpcSrv.GracefulStop()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancel()
@@ -610,6 +620,7 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 		return err
 	case <-ctx.Done():
 		probes.SetDraining()
+		grpcHealth.Shutdown()
 		if cfg.DrainDelay > 0 {
 			time.Sleep(cfg.DrainDelay)
 		}

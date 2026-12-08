@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"stravin.dev/core/internal/gitexec"
+	"stravin.dev/core/internal/health"
 	"stravin.dev/core/internal/lease"
 	"stravin.dev/core/internal/rpc"
 	"stravin.dev/core/internal/storage/ddb"
@@ -173,6 +174,7 @@ type ServerConfig struct {
 	Region                 string
 	MaxUploadPacks         int
 	UploadPackQueueTimeout time.Duration
+	Probes                 *health.Registry
 }
 
 // Server implements rpc.GitWireHandler for stravin-node.
@@ -182,6 +184,7 @@ type Server struct {
 	writeHandler           WriteHandler
 	bundleResolver         BundleURIResolver
 	leaseRefresher         *LeaseRefresher
+	probes                 *health.Registry
 	tracer                 trace.Tracer
 	metrics                *Metrics
 	logger                 *slog.Logger
@@ -236,6 +239,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		writeHandler:           wh,
 		bundleResolver:         cfg.BundleResolver,
 		leaseRefresher:         cfg.LeaseRefresher,
+		probes:                 cfg.Probes,
 		tracer:                 tp.Tracer("stravin-node"),
 		metrics:                metrics,
 		logger:                 logger,
@@ -252,6 +256,9 @@ func (s *Server) LeaseRefresher() *LeaseRefresher {
 
 // HandleGitWire implements rpc.GitWireHandler.
 func (s *Server) HandleGitWire(ctx context.Context, meta rpc.RequestMeta, stream rpc.GitWireStream) error {
+	if s.probes != nil && !s.probes.Ready() {
+		return status.Error(codes.Unavailable, rpc.NotServingMessage)
+	}
 	start := time.Now()
 	ctx = extractTraceContext(ctx, meta.TraceParent)
 
