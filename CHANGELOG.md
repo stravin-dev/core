@@ -1,3 +1,16 @@
+# [1.32.0](https://github.com/stravin-dev/core/compare/v1.31.0...v1.32.0) (2026-12-08)
+
+
+### Bug Fixes
+
+* **edge:** prevent concurrent stdin.Read race on warm NOT_SERVING ([f915418](https://github.com/stravin-dev/core/commit/f915418e1402957135ce230c2f2b0a16a9f970d1))
+
+
+### Features
+
+* **edge,rpc:** add gRPC keepalives and NOT_SERVING readiness retries ([#241](https://github.com/stravin-dev/core/issues/241)) ([7e6fd06](https://github.com/stravin-dev/core/commit/7e6fd06e8de2f36660e701ffc3f3b0de6a046370))
+* **edge,rpc:** add gRPC keepalives and NOT_SERVING readiness retries ([#247](https://github.com/stravin-dev/core/issues/247)) ([c30630a](https://github.com/stravin-dev/core/commit/c30630a05ed4a3325994ce15487c3e92a7458ace))
+
 # [1.31.0](https://github.com/stravin-dev/core/compare/v1.30.0...v1.31.0) (2026-12-08)
 
 
