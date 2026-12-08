@@ -11,6 +11,7 @@ import (
 	"sort"
 
 	"stravin.dev/core/internal/pack"
+	"stravin.dev/core/internal/tenant"
 )
 
 // Tier0Strategy implements fast pure-Go LSM Tier-0 compaction: it downloads
@@ -44,6 +45,9 @@ func (s *Tier0Strategy) Compact(ctx context.Context, req StrategyRequest) (Strat
 	if len(req.Inputs) == 0 {
 		return StrategyResult{}, ErrNothingToCompact
 	}
+	if err := req.Policy.Validate(); err != nil {
+		return StrategyResult{}, err
+	}
 
 	algo := pack.DefaultHashAlgorithm(req.HashAlgorithm)
 
@@ -71,9 +75,63 @@ func (s *Tier0Strategy) Compact(ctx context.Context, req StrategyRequest) (Strat
 		}
 	}
 
+	if !req.Policy.SeparateTreePack {
+		out, err := s.buildAndUploadPack(ctx, req.Repo, objects, algo, PackKindCombined)
+		if err != nil {
+			return StrategyResult{}, err
+		}
+		return StrategyResult{
+			OutputPackID: out.PackID,
+			OutputSize:   out.SizeBytes,
+		}, nil
+	}
+
+	treeObjects := make(map[pack.OID]*pack.Object)
+	mainObjects := make(map[pack.OID]*pack.Object)
+	for oid, obj := range objects {
+		if obj.Type == pack.ObjTree {
+			treeObjects[oid] = obj
+		} else {
+			mainObjects[oid] = obj
+		}
+	}
+
+	var outputPacks []OutputPack
+	var totalSize int64
+	if len(treeObjects) > 0 {
+		out, err := s.buildAndUploadPack(ctx, req.Repo, treeObjects, algo, PackKindTree)
+		if err != nil {
+			return StrategyResult{}, err
+		}
+		outputPacks = append(outputPacks, out)
+		totalSize += out.SizeBytes
+	}
+	if len(mainObjects) > 0 {
+		out, err := s.buildAndUploadPack(ctx, req.Repo, mainObjects, algo, PackKindMain)
+		if err != nil {
+			return StrategyResult{}, err
+		}
+		outputPacks = append(outputPacks, out)
+		totalSize += out.SizeBytes
+	}
+
+	return StrategyResult{
+		OutputPackID: outputPacks[0].PackID,
+		OutputSize:   totalSize,
+		OutputPacks:  outputPacks,
+	}, nil
+}
+
+func (s *Tier0Strategy) buildAndUploadPack(
+	ctx context.Context,
+	repo tenant.RepoKey,
+	objects map[pack.OID]*pack.Object,
+	algo pack.HashAlgorithm,
+	kind string,
+) (OutputPack, error) {
 	mergedPack, err := buildConsolidatedPack(objects, algo)
 	if err != nil {
-		return StrategyResult{}, fmt.Errorf("compaction tier0: build merged pack: %w", err)
+		return OutputPack{}, fmt.Errorf("compaction tier0: build merged pack: %w", err)
 	}
 
 	parsedMerged, err := pack.Parse(bytes.NewReader(mergedPack), pack.ParseOptions{
@@ -81,22 +139,23 @@ func (s *Tier0Strategy) Compact(ctx context.Context, req StrategyRequest) (Strat
 		HashAlgorithm: algo,
 	})
 	if err != nil {
-		return StrategyResult{}, fmt.Errorf("compaction tier0: verify merged pack: %w", err)
+		return OutputPack{}, fmt.Errorf("compaction tier0: verify merged pack: %w", err)
 	}
 
 	idxBytes, err := pack.BuildIdx(parsedMerged)
 	if err != nil {
-		return StrategyResult{}, fmt.Errorf("compaction tier0: build idx: %w", err)
+		return OutputPack{}, fmt.Errorf("compaction tier0: build idx: %w", err)
 	}
 
 	packSHA256 := sha256Hex(mergedPack)
-	if err := s.store.PutPack(ctx, req.Repo, packSHA256, mergedPack, idxBytes); err != nil {
-		return StrategyResult{}, fmt.Errorf("compaction tier0: upload merged pack %s: %w", packSHA256, err)
+	if err := s.store.PutPack(ctx, repo, packSHA256, mergedPack, idxBytes); err != nil {
+		return OutputPack{}, fmt.Errorf("compaction tier0: upload merged pack %s: %w", packSHA256, err)
 	}
 
-	return StrategyResult{
-		OutputPackID: packSHA256,
-		OutputSize:   int64(len(mergedPack)),
+	return OutputPack{
+		PackID:    packSHA256,
+		SizeBytes: int64(len(mergedPack)),
+		Kind:      kind,
 	}, nil
 }
 

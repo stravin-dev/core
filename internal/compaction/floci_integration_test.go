@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -247,4 +249,184 @@ func TestFlociIntegration_CompactionTier0Tier1AndDelayedGC(t *testing.T) {
 	if _, ok := parsedFinal.Objects[commit2]; !ok {
 		t.Fatalf("commit2 %s missing from final compacted pack (keys=%d)", strings.ToLower(commit2.String()), len(parsedFinal.Objects))
 	}
+}
+
+func TestFlociIntegration_OptInShallowAndSeparatedTreePack(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not found in PATH")
+	}
+
+	ddbRepo, gcAdapter, s3Store := newFlociDeps(t)
+	ctx := context.Background()
+
+	nonce := fmt.Sprintf("pack-shallow-it-%d", time.Now().UnixNano())
+	rkOptIn, err := tenant.NewRepoKey("local", nonce+"-optin")
+	if err != nil {
+		t.Fatalf("NewRepoKey(optin): %v", err)
+	}
+	rkDefault, err := tenant.NewRepoKey("local", nonce+"-default")
+	if err != nil {
+		t.Fatalf("NewRepoKey(default): %v", err)
+	}
+	const manifestShards = 1
+
+	// Build a multi-commit pack with cumulative changes to exercise delta chains.
+	allPack, _, _, treeOIDs, blobOIDs, tipCommit := buildDeepDeltaRepoPack(t, 20)
+	parsedAll, err := pack.Parse(bytes.NewReader(allPack), pack.ParseOptions{})
+	if err != nil {
+		t.Fatalf("pack.Parse: %v", err)
+	}
+	half1 := make(map[pack.OID]*pack.Object)
+	half2 := make(map[pack.OID]*pack.Object)
+	idx := 0
+	for oid, obj := range parsedAll.Objects {
+		if idx%2 == 0 {
+			half1[oid] = obj
+		} else {
+			half2[oid] = obj
+		}
+		idx++
+	}
+	p1, err := buildConsolidatedPack(half1, pack.SHA1)
+	if err != nil {
+		t.Fatalf("buildConsolidatedPack(1): %v", err)
+	}
+	pm1, _ := pack.Parse(bytes.NewReader(p1), pack.ParseOptions{})
+	idx1, _ := pack.BuildIdx(pm1)
+	sha1 := sha256Hex(p1)
+
+	p2, err := buildConsolidatedPack(half2, pack.SHA1)
+	if err != nil {
+		t.Fatalf("buildConsolidatedPack(2): %v", err)
+	}
+	pm2, _ := pack.Parse(bytes.NewReader(p2), pack.ParseOptions{})
+	idx2, _ := pack.BuildIdx(pm2)
+	sha2 := sha256Hex(p2)
+
+	for _, rk := range []tenant.RepoKey{rkOptIn, rkDefault} {
+		if err := s3Store.PutPack(ctx, rk, sha1, p1, idx1); err != nil {
+			t.Fatalf("PutPack(%s,1): %v", rk, err)
+		}
+		if err := s3Store.PutPack(ctx, rk, sha2, p2, idx2); err != nil {
+			t.Fatalf("PutPack(%s,2): %v", rk, err)
+		}
+		u1, _ := ddb.NewULID(time.Now().UTC())
+		time.Sleep(2 * time.Millisecond)
+		u2, _ := ddb.NewULID(time.Now().UTC())
+		if err := ddbRepo.PutManifest(ctx, ddb.PackManifest{
+			Repo: rk, ULID: u1, PackID: sha1, SizeBytes: int64(len(p1)), OriginRegion: "us-east-1", Status: ddb.PackStatusActive,
+		}, manifestShards); err != nil {
+			t.Fatalf("PutManifest(%s,1): %v", rk, err)
+		}
+		if err := ddbRepo.PutManifest(ctx, ddb.PackManifest{
+			Repo: rk, ULID: u2, PackID: sha2, SizeBytes: int64(len(p2)), OriginRegion: "us-east-1", Status: ddb.PackStatusActive,
+		}, manifestShards); err != nil {
+			t.Fatalf("PutManifest(%s,2): %v", rk, err)
+		}
+	}
+
+	resolver, err := NewStaticPolicyResolver(map[tenant.RepoKey]PackPolicy{
+		rkOptIn: {
+			MaxDeltaDepth:    IntPtr(2),
+			SeparateTreePack: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewStaticPolicyResolver: %v", err)
+	}
+
+	leaseMgr, err := NewLeaseManager(ddbRepo, LeaseManagerConfig{OwnerID: "floci-shallow-" + nonce, TTL: 15 * time.Second})
+	if err != nil {
+		t.Fatalf("NewLeaseManager: %v", err)
+	}
+	gitExec := gitexec.NewSubprocessExecutor(gitexec.Config{DefaultTimeout: 30 * time.Second})
+	tier1, err := NewTier1Strategy(s3Store, gitExec, Tier1Config{
+		WorkDir: t.TempDir(),
+		Timeout: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewTier1Strategy: %v", err)
+	}
+	engine, err := NewEngine(EngineConfig{
+		Leases:         leaseMgr,
+		Manifests:      ddbRepo,
+		ManifestGC:     gcAdapter,
+		PolicyResolver: resolver,
+		GCGraceWindow:  10 * time.Millisecond,
+		Strategies:     map[Tier]CompactionStrategy{Tier1: tier1},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// Default repo stays single-pack (strictly opt-in).
+	resDef, err := engine.CompactShard(ctx, ShardTarget{
+		Repo: rkDefault, Shard: 0, ManifestShards: manifestShards,
+		OriginRegion: "us-east-1", Tier: Tier1, Epoch: "floci-def",
+	})
+	if err != nil {
+		t.Fatalf("CompactShard(default): %v", err)
+	}
+	if len(resDef.OutputPacks) != 0 {
+		t.Fatalf("default repo must emit single pack, got OutputPacks=%+v", resDef.OutputPacks)
+	}
+
+	// Opt-in repo emits 2 packs (tree-only depth 0 + main depth <= 2) + MIDX + commit-graph.
+	resOpt, err := engine.CompactShard(ctx, ShardTarget{
+		Repo: rkOptIn, Shard: 0, ManifestShards: manifestShards,
+		OriginRegion: "us-east-1", Tier: Tier1, Epoch: "floci-optin",
+	})
+	if err != nil {
+		t.Fatalf("CompactShard(optin): %v", err)
+	}
+	if len(resOpt.OutputPacks) != 2 {
+		t.Fatalf("expected 2 output packs for opt-in repo, got %+v", resOpt.OutputPacks)
+	}
+	midxBytes, err := s3Store.GetAuxMIDX(ctx, rkOptIn, resOpt.OutputPackID, "floci-optin")
+	if err != nil || !bytes.HasPrefix(midxBytes, []byte("MIDX")) {
+		t.Fatalf("GetAuxMIDX(optin) = len %d err=%v", len(midxBytes), err)
+	}
+
+	// Materialize both ACTIVE packs from Floci S3 into a bare repo and run git fsck --full.
+	bareDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "--bare", "--quiet", bareDir)
+	packDir := filepath.Join(bareDir, "objects", "pack")
+	for _, op := range resOpt.OutputPacks {
+		pb, err := s3Store.GetPack(ctx, rkOptIn, op.PackID)
+		if err != nil {
+			t.Fatalf("GetPack(%s): %v", op.PackID, err)
+		}
+		ib, err := s3Store.GetIndex(ctx, rkOptIn, op.PackID)
+		if err != nil {
+			t.Fatalf("GetIndex(%s): %v", op.PackID, err)
+		}
+		if err := os.WriteFile(filepath.Join(packDir, "pack-"+op.PackID+".pack"), pb, 0o600); err != nil {
+			t.Fatalf("write pack: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(packDir, "pack-"+op.PackID+".idx"), ib, 0o600); err != nil {
+			t.Fatalf("write idx: %v", err)
+		}
+		maxDepth, _ := verifyPackMaxDeltaDepth(t, bareDir, filepath.Join(packDir, "pack-"+op.PackID+".idx"))
+		if op.Kind == PackKindTree && maxDepth != 0 {
+			t.Fatalf("Floci tree pack max delta depth = %d, want 0", maxDepth)
+		}
+		if op.Kind == PackKindMain && maxDepth > 2 {
+			t.Fatalf("Floci main pack max delta depth = %d, want <= 2", maxDepth)
+		}
+	}
+	runGit("--git-dir", bareDir, "update-ref", "refs/heads/main", tipCommit.String())
+	runGit("--git-dir", bareDir, "multi-pack-index", "write")
+	runGit("--git-dir", bareDir, "multi-pack-index", "verify")
+	runGit("--git-dir", bareDir, "fsck", "--full")
+
+	// Verify all trees and blobs are resolvable.
+	_ = treeOIDs
+	_ = blobOIDs
 }

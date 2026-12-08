@@ -71,6 +71,9 @@ func (s *Tier1Strategy) Compact(ctx context.Context, req StrategyRequest) (Strat
 	if len(req.Inputs) == 0 {
 		return StrategyResult{}, ErrNothingToCompact
 	}
+	if err := req.Policy.Validate(); err != nil {
+		return StrategyResult{}, err
+	}
 
 	tmpDir, err := os.MkdirTemp(s.workDir, "stravin-tier1-*")
 	if err != nil {
@@ -150,30 +153,53 @@ func (s *Tier1Strategy) Compact(ctx context.Context, req StrategyRequest) (Strat
 	}
 
 	hasReachableRefs := len(req.Refs) > 0 || len(discoveredCommits) > 0
-	repackReq := gitexec.RepackRequest{
-		Repo:             req.Repo,
-		RepoDir:          tmpDir,
-		Repack:           true,
-		All:              true,
-		DeleteRedundant:  true,
-		Quiet:            true,
-		WriteMIDX:        true,
-		WriteBitmap:      hasReachableRefs,
-		WriteCommitGraph: hasReachableRefs,
-		Timeout:          s.timeout,
-	}
-	if err := s.gitExec.ExecRepack(ctx, repackReq); err != nil {
-		return StrategyResult{}, fmt.Errorf("compaction tier1: gitexec repack: %w", err)
-	}
 
-	packBytes, idxBytes, err := readRepackedArtifact(packDir)
-	if err != nil {
-		return StrategyResult{}, fmt.Errorf("compaction tier1: read repacked artifact: %w", err)
-	}
+	var (
+		packSHA256  string
+		outputSize  int64
+		outputPacks []OutputPack
+	)
+	if req.Policy.SeparateTreePack {
+		packExec, ok := s.gitExec.(gitexec.PackObjectsExecutor)
+		if !ok {
+			return StrategyResult{}, fmt.Errorf("compaction tier1: git executor does not support separated tree-pack generation")
+		}
+		outputPacks, err = s.compactSeparatedTreePack(ctx, packExec, req, tmpDir, packDir, hasReachableRefs)
+		if err != nil {
+			return StrategyResult{}, err
+		}
+		packSHA256 = outputPacks[0].PackID
+		for _, op := range outputPacks {
+			outputSize += op.SizeBytes
+		}
+	} else {
+		repackReq := gitexec.RepackRequest{
+			Repo:             req.Repo,
+			RepoDir:          tmpDir,
+			Repack:           true,
+			All:              true,
+			DeleteRedundant:  true,
+			Quiet:            true,
+			WriteMIDX:        true,
+			WriteBitmap:      hasReachableRefs,
+			WriteCommitGraph: hasReachableRefs,
+			MaxDeltaDepth:    req.Policy.MaxDeltaDepth,
+			Timeout:          s.timeout,
+		}
+		if err := s.gitExec.ExecRepack(ctx, repackReq); err != nil {
+			return StrategyResult{}, fmt.Errorf("compaction tier1: gitexec repack: %w", err)
+		}
 
-	packSHA256 := sha256Hex(packBytes)
-	if err := s.store.PutPack(ctx, req.Repo, packSHA256, packBytes, idxBytes); err != nil {
-		return StrategyResult{}, fmt.Errorf("compaction tier1: upload repacked pack %s: %w", packSHA256, err)
+		packBytes, idxBytes, readErr := readRepackedArtifact(packDir)
+		if readErr != nil {
+			return StrategyResult{}, fmt.Errorf("compaction tier1: read repacked artifact: %w", readErr)
+		}
+
+		packSHA256 = sha256Hex(packBytes)
+		if err := s.store.PutPack(ctx, req.Repo, packSHA256, packBytes, idxBytes); err != nil {
+			return StrategyResult{}, fmt.Errorf("compaction tier1: upload repacked pack %s: %w", packSHA256, err)
+		}
+		outputSize = int64(len(packBytes))
 	}
 
 	epoch := req.Epoch
@@ -231,11 +257,156 @@ func (s *Tier1Strategy) Compact(ctx context.Context, req StrategyRequest) (Strat
 
 	return StrategyResult{
 		OutputPackID: packSHA256,
-		OutputSize:   int64(len(packBytes)),
+		OutputSize:   outputSize,
+		OutputPacks:  outputPacks,
 		AuxMIDXKey:   auxMIDXKey,
 		AuxGraphKey:  auxGraphKey,
 		BundleKey:    bundleKey,
 	}, nil
+}
+
+type generatedPackSpec struct {
+	packFile string
+	kind     string
+}
+
+func (s *Tier1Strategy) compactSeparatedTreePack(
+	ctx context.Context,
+	packExec gitexec.PackObjectsExecutor,
+	req StrategyRequest,
+	tmpDir, packDir string,
+	hasReachableRefs bool,
+) ([]OutputPack, error) {
+	stagedFiles, err := listPackFiles(packDir)
+	if err != nil {
+		return nil, fmt.Errorf("compaction tier1: list staged packs: %w", err)
+	}
+
+	entries, err := packExec.ExecListObjectsByType(ctx, gitexec.ListObjectsRequest{
+		Repo:    req.Repo,
+		RepoDir: tmpDir,
+		Timeout: s.timeout,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("compaction tier1: list objects by type: %w", err)
+	}
+
+	var treeOIDs, mainOIDs []string
+	for _, entry := range entries {
+		if entry.Type == "tree" {
+			treeOIDs = append(treeOIDs, entry.OID)
+		} else {
+			mainOIDs = append(mainOIDs, entry.OID)
+		}
+	}
+	sort.Strings(treeOIDs)
+	sort.Strings(mainOIDs)
+
+	if len(treeOIDs) == 0 && len(mainOIDs) == 0 {
+		return nil, errors.New("compaction tier1: no objects found for separated tree-pack compaction")
+	}
+
+	packPrefix := filepath.Join(packDir, "pack")
+	var generated []generatedPackSpec
+	keepPackFiles := make(map[string]struct{}, 2)
+
+	if len(treeOIDs) > 0 {
+		treeDepth := req.Policy.EffectiveTreeDeltaDepth()
+		treeHash, err := packExec.ExecPackObjects(ctx, gitexec.PackObjectsRequest{
+			Repo:          req.Repo,
+			RepoDir:       tmpDir,
+			OutputPrefix:  packPrefix,
+			OIDs:          treeOIDs,
+			MaxDeltaDepth: &treeDepth,
+			NoReuseDelta:  true,
+			Quiet:         true,
+			Timeout:       s.timeout,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("compaction tier1: pack tree objects: %w", err)
+		}
+		packFile := "pack-" + treeHash + ".pack"
+		generated = append(generated, generatedPackSpec{packFile: packFile, kind: PackKindTree})
+		keepPackFiles[packFile] = struct{}{}
+	}
+
+	if len(mainOIDs) > 0 {
+		mainHash, err := packExec.ExecPackObjects(ctx, gitexec.PackObjectsRequest{
+			Repo:          req.Repo,
+			RepoDir:       tmpDir,
+			OutputPrefix:  packPrefix,
+			OIDs:          mainOIDs,
+			MaxDeltaDepth: req.Policy.MaxDeltaDepth,
+			NoReuseDelta:  req.Policy.MaxDeltaDepth != nil,
+			Quiet:         true,
+			Timeout:       s.timeout,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("compaction tier1: pack non-tree objects: %w", err)
+		}
+		packFile := "pack-" + mainHash + ".pack"
+		generated = append(generated, generatedPackSpec{packFile: packFile, kind: PackKindMain})
+		keepPackFiles[packFile] = struct{}{}
+	}
+
+	for _, oldPack := range stagedFiles {
+		if _, keep := keepPackFiles[oldPack]; keep {
+			continue
+		}
+		oldIdx := strings.TrimSuffix(oldPack, ".pack") + ".idx"
+		_ = os.Remove(filepath.Join(packDir, oldPack))
+		_ = os.Remove(filepath.Join(packDir, oldIdx))
+	}
+
+	if err := s.gitExec.ExecRepack(ctx, gitexec.RepackRequest{
+		Repo:             req.Repo,
+		RepoDir:          tmpDir,
+		WriteMIDX:        true,
+		WriteBitmap:      hasReachableRefs,
+		WriteCommitGraph: hasReachableRefs,
+		Timeout:          s.timeout,
+	}); err != nil {
+		return nil, fmt.Errorf("compaction tier1: write midx/commit-graph for separated packs: %w", err)
+	}
+
+	outputPacks := make([]OutputPack, 0, len(generated))
+	for _, spec := range generated {
+		idxFile := strings.TrimSuffix(spec.packFile, ".pack") + ".idx"
+		//nolint:gosec // packDir is our ephemeral MkdirTemp objects/pack directory
+		packBytes, err := os.ReadFile(filepath.Join(packDir, spec.packFile))
+		if err != nil {
+			return nil, fmt.Errorf("compaction tier1: read %s pack %s: %w", spec.kind, spec.packFile, err)
+		}
+		//nolint:gosec // packDir is our ephemeral MkdirTemp objects/pack directory
+		idxBytes, err := os.ReadFile(filepath.Join(packDir, idxFile))
+		if err != nil {
+			return nil, fmt.Errorf("compaction tier1: read %s idx %s: %w", spec.kind, idxFile, err)
+		}
+		packSHA256 := sha256Hex(packBytes)
+		if err := s.store.PutPack(ctx, req.Repo, packSHA256, packBytes, idxBytes); err != nil {
+			return nil, fmt.Errorf("compaction tier1: upload %s pack %s: %w", spec.kind, packSHA256, err)
+		}
+		outputPacks = append(outputPacks, OutputPack{
+			PackID:    packSHA256,
+			SizeBytes: int64(len(packBytes)),
+			Kind:      spec.kind,
+		})
+	}
+	return outputPacks, nil
+}
+
+func listPackFiles(packDir string) ([]string, error) {
+	entries, err := os.ReadDir(packDir)
+	if err != nil {
+		return nil, err
+	}
+	var packs []string
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".pack") {
+			packs = append(packs, entry.Name())
+		}
+	}
+	return packs, nil
 }
 
 func populateTier1Refs(ctx context.Context, refExec gitexec.BareRepoExecutor, repo tenant.RepoKey, dir string, refs []ddb.RefState, fallbackCommits []pack.OID, timeout time.Duration) error {

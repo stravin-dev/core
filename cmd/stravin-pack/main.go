@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -62,6 +63,7 @@ type packConfig struct {
 	CRRBreakerCooldown    time.Duration
 	GitExec               gitexec.Config
 	StaticRepos           []string
+	RepoPoliciesRaw       string
 }
 
 func loadConfig() packConfig {
@@ -101,6 +103,7 @@ func loadConfig() packConfig {
 		CRRBreakerCooldown:    envDuration("STRAVIN_PACK_CRR_BREAKER_COOLDOWN", compaction.DefaultCRRBreakerCooldown),
 		GitExec:               gitexec.LoadConfigFromEnv(defaultGitExecTimeout, nil),
 		StaticRepos:           staticRepos,
+		RepoPoliciesRaw:       strings.TrimSpace(os.Getenv("STRAVIN_PACK_REPO_POLICIES")),
 	}
 }
 
@@ -232,6 +235,30 @@ func parseStaticRepos(raw []string) ([]tenant.RepoKey, error) {
 	return out, nil
 }
 
+func parseRepoPolicies(raw string) (*compaction.StaticPolicyResolver, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var decoded map[string]compaction.PackPolicy
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		return nil, fmt.Errorf("invalid STRAVIN_PACK_REPO_POLICIES JSON: %w", err)
+	}
+	policies := make(map[tenant.RepoKey]compaction.PackPolicy, len(decoded))
+	for repoStr, pol := range decoded {
+		parts := strings.SplitN(repoStr, "/", 2)
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("invalid STRAVIN_PACK_REPO_POLICIES key %q (want tenant/repo)", repoStr)
+		}
+		rk, err := tenant.NewRepoKey(parts[0], parts[1])
+		if err != nil {
+			return nil, fmt.Errorf("invalid STRAVIN_PACK_REPO_POLICIES key %q: %w", repoStr, err)
+		}
+		policies[rk] = pol
+	}
+	return compaction.NewStaticPolicyResolver(policies)
+}
+
 func run(ctx context.Context, cfg packConfig) error {
 	telProvider, err := telemetry.Init(ctx, telemetry.Config{
 		ServiceName: serviceName,
@@ -312,11 +339,19 @@ func run(ctx context.Context, cfg packConfig) error {
 		return fmt.Errorf("init tier1 strategy: %w", err)
 	}
 
+	var policyResolver compaction.PolicyResolver
+	if resolver, err := parseRepoPolicies(cfg.RepoPoliciesRaw); err != nil {
+		return err
+	} else if resolver != nil {
+		policyResolver = resolver
+	}
+
 	engine, err := compaction.NewEngine(compaction.EngineConfig{
 		Leases:            leaseMgr,
 		Manifests:         ddbRepo,
 		ManifestGC:        gcAdapter,
 		Refs:              ddbRepo,
+		PolicyResolver:    policyResolver,
 		MinPacksTier0:     cfg.MinPacksTier0,
 		MaxTier0PackBytes: cfg.MaxTier0PackBytes,
 		GCGraceWindow:     cfg.GCGraceWindow,
