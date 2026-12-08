@@ -1,3 +1,11 @@
+## [1.32.1](https://github.com/stravin-dev/core/compare/v1.32.0...v1.32.1) (2026-12-08)
+
+
+### Performance Improvements
+
+* **cache:** move NVMe LRU access accounting off read hot path ([265eab3](https://github.com/stravin-dev/core/commit/265eab3a02b97a1890b2ebab998578b0cea97f53))
+* **cache:** move NVMe LRU access accounting off read hot path ([#248](https://github.com/stravin-dev/core/issues/248)) ([8dfff39](https://github.com/stravin-dev/core/commit/8dfff39ba26b9c5112f79a1ed909ba3ca54a8116))
+
 # [1.32.0](https://github.com/stravin-dev/core/compare/v1.31.0...v1.32.0) (2026-12-08)
 
 
