@@ -116,7 +116,7 @@ func run() error {
 	}
 	defer func() { _ = dialer.Close() }()
 
-	proxy, err := edge.NewWireProxy(dialer)
+	proxy, err := edge.NewWireProxy(dialer, edge.WithPeerRanker(router))
 	if err != nil {
 		return fmt.Errorf("init wire proxy: %w", err)
 	}
