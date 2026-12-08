@@ -36,6 +36,13 @@ const (
 	Tier1 Tier = "tier1"
 )
 
+// OutputPack describes a single packfile produced by a compaction run.
+type OutputPack struct {
+	PackID    string
+	SizeBytes int64
+	Kind      string
+}
+
 // ShardTarget identifies a single repository manifest shard queued for compaction.
 type ShardTarget struct {
 	Repo           tenant.RepoKey
@@ -46,6 +53,7 @@ type ShardTarget struct {
 	Tier           Tier
 	Epoch          string
 	ObjectFormat   ddb.ObjectFormat
+	Policy         PackPolicy
 }
 
 // JobResult summarizes the outcome of a single shard compaction run.
@@ -56,6 +64,7 @@ type JobResult struct {
 	InputPacks     int
 	OutputPackID   string
 	OutputSize     int64
+	OutputPacks    []OutputPack
 	BytesReclaimed int64
 	AuxMIDXKey     string
 	AuxGraphKey    string
@@ -135,6 +144,7 @@ type StrategyRequest struct {
 	Epoch         string
 	OriginRegion  lease.Region
 	HashAlgorithm pack.HashAlgorithm
+	Policy        PackPolicy
 	Inputs        []ddb.PackManifest
 	Refs          []ddb.RefState
 }
@@ -143,6 +153,7 @@ type StrategyRequest struct {
 type StrategyResult struct {
 	OutputPackID string
 	OutputSize   int64
+	OutputPacks  []OutputPack
 	AuxMIDXKey   string
 	AuxGraphKey  string
 	BundleKey    string

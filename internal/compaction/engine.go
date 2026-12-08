@@ -35,6 +35,7 @@ type EngineConfig struct {
 	Manifests         ManifestStore
 	ManifestGC        ManifestGCStore
 	Refs              RefLister
+	PolicyResolver    PolicyResolver
 	Strategies        map[Tier]CompactionStrategy
 	MinPacksTier0     int
 	MinPacksTier1     int
@@ -54,6 +55,7 @@ type Engine struct {
 	manifests         ManifestStore
 	manifestGC        ManifestGCStore
 	refs              RefLister
+	policyResolver    PolicyResolver
 	strategies        map[Tier]CompactionStrategy
 	minPacksTier0     int
 	minPacksTier1     int
@@ -124,6 +126,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		manifests:         cfg.Manifests,
 		manifestGC:        cfg.ManifestGC,
 		refs:              cfg.Refs,
+		policyResolver:    cfg.PolicyResolver,
 		strategies:        strats,
 		minPacksTier0:     minTier0,
 		minPacksTier1:     minTier1,
@@ -258,12 +261,30 @@ func (e *Engine) CompactShard(ctx context.Context, target ShardTarget) (JobResul
 		originRegion = activePacks[0].OriginRegion
 	}
 
+	policy := target.Policy
+	if policy.IsDefault() && e.policyResolver != nil {
+		policy, err = e.policyResolver.ResolvePolicy(leaseCtx, target.Repo)
+		if err != nil {
+			e.metrics.recordCompactionCycle(spanCtx, target.Tier, "error", e.clock.Now().Sub(start))
+			rootSpan.RecordError(err)
+			rootSpan.SetStatus(codes.Error, err.Error())
+			return JobResult{}, fmt.Errorf("compaction: resolve policy: %w", err)
+		}
+	}
+	if err := policy.Validate(); err != nil {
+		e.metrics.recordCompactionCycle(spanCtx, target.Tier, "error", e.clock.Now().Sub(start))
+		rootSpan.RecordError(err)
+		rootSpan.SetStatus(codes.Error, err.Error())
+		return JobResult{}, err
+	}
+
 	stratRes, err := strategy.Compact(leaseCtx, StrategyRequest{
 		Repo:          target.Repo,
 		Shard:         target.Shard,
 		Epoch:         target.Epoch,
 		OriginRegion:  originRegion,
 		HashAlgorithm: hashAlgo,
+		Policy:        policy,
 		Inputs:        activePacks,
 		Refs:          refs,
 	})
@@ -281,36 +302,56 @@ func (e *Engine) CompactShard(ctx context.Context, target ShardTarget) (JobResul
 		return JobResult{}, fmt.Errorf("%w: %w", ErrLeaseLost, err)
 	}
 
-	// Phase 1 (Publish): Insert the new consolidated ACTIVE pack entry into MS#{m}.
+	// Phase 1 (Publish): Insert the new consolidated ACTIVE pack entries into MS#{m}.
 	now := e.clock.Now().UTC()
 	newULID, err := e.ulidGen(now)
 	if err != nil {
 		return JobResult{}, fmt.Errorf("compaction: generate ulid: %w", err)
 	}
-	newManifest := ddb.PackManifest{
-		Repo:         target.Repo,
-		ULID:         newULID,
-		PackID:       stratRes.OutputPackID,
-		SizeBytes:    stratRes.OutputSize,
-		OriginRegion: originRegion,
-		Status:       ddb.PackStatusActive,
-		CreatedAt:    now,
+
+	outputPacks := stratRes.OutputPacks
+	if len(outputPacks) == 0 {
+		outputPacks = []OutputPack{{
+			PackID:    stratRes.OutputPackID,
+			SizeBytes: stratRes.OutputSize,
+			Kind:      PackKindCombined,
+		}}
+	}
+	newManifests := make([]ddb.PackManifest, 0, len(outputPacks))
+	publishedIDs := make(map[string]struct{}, len(outputPacks))
+	var totalOutputSize int64
+	for _, op := range outputPacks {
+		newManifests = append(newManifests, ddb.PackManifest{
+			Repo:         target.Repo,
+			ULID:         newULID,
+			PackID:       op.PackID,
+			SizeBytes:    op.SizeBytes,
+			OriginRegion: originRegion,
+			Status:       ddb.PackStatusActive,
+			CreatedAt:    now,
+		})
+		publishedIDs[op.PackID] = struct{}{}
+		totalOutputSize += op.SizeBytes
+	}
+	primaryPackID := stratRes.OutputPackID
+	if primaryPackID == "" && len(outputPacks) > 0 {
+		primaryPackID = outputPacks[0].PackID
 	}
 
-	if err := e.publishPhase(leaseCtx, target, newManifest); err != nil {
+	if err := e.publishPhase(leaseCtx, target, newManifests); err != nil {
 		e.metrics.recordCompactionCycle(spanCtx, target.Tier, "error", e.clock.Now().Sub(start))
 		rootSpan.RecordError(err)
 		rootSpan.SetStatus(codes.Error, err.Error())
 		return JobResult{}, err
 	}
 
-	// Filter out any input pack whose PackID matches the newly published output
+	// Filter out any input pack whose (PackID, ULID) matches a newly published output
 	// (e.g. an idempotent single-pack Tier-1 repack producing identical bytes).
 	toSupersede := make([]ddb.PackManifest, 0, len(activePacks))
 	var inputBytes int64
 	for _, p := range activePacks {
 		inputBytes += p.SizeBytes
-		if p.PackID == stratRes.OutputPackID && p.ULID == newULID {
+		if _, dup := publishedIDs[p.PackID]; dup && p.ULID == newULID {
 			continue
 		}
 		toSupersede = append(toSupersede, p)
@@ -318,7 +359,7 @@ func (e *Engine) CompactShard(ctx context.Context, target ShardTarget) (JobResul
 
 	// Phase 2 (Supersede): Mark old source packs COMPACTED with GC grace window.
 	if len(toSupersede) > 0 {
-		if err := e.supersedePhase(leaseCtx, target, toSupersede, now, newManifest.PackID); err != nil {
+		if err := e.supersedePhase(leaseCtx, target, toSupersede, now, primaryPackID); err != nil {
 			e.metrics.recordCompactionCycle(spanCtx, target.Tier, "error", e.clock.Now().Sub(start))
 			rootSpan.RecordError(err)
 			rootSpan.SetStatus(codes.Error, err.Error())
@@ -326,20 +367,26 @@ func (e *Engine) CompactShard(ctx context.Context, target ShardTarget) (JobResul
 		}
 	}
 
-	reclaimed := inputBytes - stratRes.OutputSize
+	reclaimed := inputBytes - totalOutputSize
 	if reclaimed < 0 {
 		reclaimed = 0
 	}
 	e.metrics.recordBytesReclaimed(spanCtx, string(target.Tier), reclaimed)
 	e.metrics.recordCompactionCycle(spanCtx, target.Tier, "ok", e.clock.Now().Sub(start))
 
+	var resultPacks []OutputPack
+	if len(stratRes.OutputPacks) > 0 {
+		resultPacks = stratRes.OutputPacks
+	}
+
 	return JobResult{
 		Repo:           target.Repo,
 		Shard:          target.Shard,
 		Tier:           target.Tier,
 		InputPacks:     len(activePacks),
-		OutputPackID:   stratRes.OutputPackID,
-		OutputSize:     stratRes.OutputSize,
+		OutputPackID:   primaryPackID,
+		OutputSize:     totalOutputSize,
+		OutputPacks:    resultPacks,
 		BytesReclaimed: reclaimed,
 		AuxMIDXKey:     stratRes.AuxMIDXKey,
 		AuxGraphKey:    stratRes.AuxGraphKey,
@@ -347,7 +394,11 @@ func (e *Engine) CompactShard(ctx context.Context, target ShardTarget) (JobResul
 	}, nil
 }
 
-func (e *Engine) publishPhase(ctx context.Context, target ShardTarget, newManifest ddb.PackManifest) error {
+func (e *Engine) publishPhase(ctx context.Context, target ShardTarget, newManifests []ddb.PackManifest) error {
+	primaryPackID := ""
+	if len(newManifests) > 0 {
+		primaryPackID = newManifests[0].PackID
+	}
 	pubCtx, span := e.metrics.Tracer().Start(ctx, "ddb.manifest_publish",
 		trace.WithAttributes(
 			append(
@@ -356,13 +407,13 @@ func (e *Engine) publishPhase(ctx context.Context, target ShardTarget, newManife
 					RepoID(string(target.Repo.RepoID)).
 					ManifestShard(target.Shard).
 					Build(),
-				telemetry.AttrPackID.String(newManifest.PackID),
+				telemetry.AttrPackID.String(primaryPackID),
 			)...,
 		),
 	)
 	defer span.End()
 
-	if err := e.manifests.PublishCompactedPacks(pubCtx, target.Repo, target.ManifestShards, []ddb.PackManifest{newManifest}); err != nil {
+	if err := e.manifests.PublishCompactedPacks(pubCtx, target.Repo, target.ManifestShards, newManifests); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return fmt.Errorf("compaction: phase 1 publish manifest: %w", err)

@@ -277,3 +277,58 @@ func TestRun_FailClosedOnInvalidKMSKeyID(t *testing.T) {
 		t.Fatalf("run(whitespace KMSKeyID) err = %v, want crypto.ErrInvalidInput", err)
 	}
 }
+
+func TestParseRepoPolicies_DefaultOffAndOverrides(t *testing.T) {
+	t.Run("default_off_when_unset", func(t *testing.T) {
+		t.Setenv("STRAVIN_PACK_REPO_POLICIES", "")
+		cfg := loadConfig()
+		if cfg.RepoPoliciesRaw != "" {
+			t.Fatalf("RepoPoliciesRaw = %q, want empty", cfg.RepoPoliciesRaw)
+		}
+		resolver, err := parseRepoPolicies(cfg.RepoPoliciesRaw)
+		if err != nil {
+			t.Fatalf("parseRepoPolicies(empty): %v", err)
+		}
+		if resolver != nil {
+			t.Fatalf("expected nil resolver when unset, got %+v", resolver)
+		}
+	})
+
+	t.Run("parses_valid_per_repo_policies", func(t *testing.T) {
+		raw := `{"acme/monorepo":{"max_delta_depth":2,"separate_tree_pack":true,"tree_delta_depth":0}}`
+		t.Setenv("STRAVIN_PACK_REPO_POLICIES", raw)
+		cfg := loadConfig()
+		resolver, err := parseRepoPolicies(cfg.RepoPoliciesRaw)
+		if err != nil {
+			t.Fatalf("parseRepoPolicies: %v", err)
+		}
+		if resolver == nil {
+			t.Fatal("expected non-nil resolver")
+		}
+		rk, _ := tenant.NewRepoKey("acme", "monorepo")
+		pol, err := resolver.ResolvePolicy(context.Background(), rk)
+		if err != nil {
+			t.Fatalf("ResolvePolicy: %v", err)
+		}
+		if !pol.SeparateTreePack || pol.MaxDeltaDepth == nil || *pol.MaxDeltaDepth != 2 || pol.EffectiveTreeDeltaDepth() != 0 {
+			t.Fatalf("unexpected resolved policy: %+v", pol)
+		}
+		other, _ := tenant.NewRepoKey("acme", "default-repo")
+		defPol, err := resolver.ResolvePolicy(context.Background(), other)
+		if err != nil || !defPol.IsDefault() {
+			t.Fatalf("unlisted repo must use default policy, got %+v err=%v", defPol, err)
+		}
+	})
+
+	t.Run("rejects_invalid_json_or_negative_depth", func(t *testing.T) {
+		for _, bad := range []string{
+			`{not-json}`,
+			`{"badkey":{"separate_tree_pack":true}}`,
+			`{"acme/repo":{"max_delta_depth":-1}}`,
+		} {
+			if _, err := parseRepoPolicies(bad); err == nil {
+				t.Errorf("parseRepoPolicies(%q) = nil, want error", bad)
+			}
+		}
+	})
+}

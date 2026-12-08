@@ -70,6 +70,38 @@ type BundleExecutor interface {
 	ExecBundleCreate(ctx context.Context, req BundleCreateRequest) error
 }
 
+// PackObjectsExecutor is the narrow interface for listing repository objects by
+// type and building targeted packfiles with explicit delta depth bounds.
+type PackObjectsExecutor interface {
+	ExecListObjectsByType(ctx context.Context, req ListObjectsRequest) ([]ObjectEntry, error)
+	ExecPackObjects(ctx context.Context, req PackObjectsRequest) (string, error)
+}
+
+// ObjectEntry identifies a single Git object and its type ("commit", "tree", "blob", "tag").
+type ObjectEntry struct {
+	OID  string
+	Type string
+}
+
+// ListObjectsRequest configures `git cat-file --batch-all-objects --batch-check`.
+type ListObjectsRequest struct {
+	Repo    tenant.RepoKey
+	RepoDir string
+	Timeout time.Duration
+}
+
+// PackObjectsRequest configures `git pack-objects` for targeted object sets.
+type PackObjectsRequest struct {
+	Repo          tenant.RepoKey
+	RepoDir       string
+	OutputPrefix  string
+	OIDs          []string
+	MaxDeltaDepth *int
+	NoReuseDelta  bool
+	Quiet         bool
+	Timeout       time.Duration
+}
+
 // UploadPackRequest configures a read-only git-upload-pack subprocess.
 type UploadPackRequest struct {
 	Repo          tenant.RepoKey
@@ -163,6 +195,7 @@ type RepackRequest struct {
 	Quiet            bool
 	WriteMIDX        bool
 	WriteCommitGraph bool
+	MaxDeltaDepth    *int
 	StdinPacks       []string
 	Stdout           io.Writer
 	Stderr           io.Writer
@@ -372,6 +405,9 @@ func (e *SubprocessExecutor) ExecRepack(ctx context.Context, req RepackRequest) 
 	}
 
 	if req.Repack {
+		if req.MaxDeltaDepth != nil && *req.MaxDeltaDepth < 0 {
+			return fmt.Errorf("%w: max delta depth %d must be >= 0", ErrInvalidRequest, *req.MaxDeltaDepth)
+		}
 		args := []string{"--git-dir", req.RepoDir, "repack"}
 		if req.All {
 			args = append(args, "-a")
@@ -381,6 +417,9 @@ func (e *SubprocessExecutor) ExecRepack(ctx context.Context, req RepackRequest) 
 		}
 		if req.Geometric > 0 {
 			args = append(args, "--geometric="+strconv.Itoa(req.Geometric))
+		}
+		if req.MaxDeltaDepth != nil {
+			args = append(args, "-f", "--depth="+strconv.Itoa(*req.MaxDeltaDepth))
 		}
 		if req.WriteBitmap && !req.WriteMIDX {
 			args = append(args, "-b")
@@ -590,6 +629,99 @@ func (e *SubprocessExecutor) ExecBundleCreate(ctx context.Context, req BundleCre
 	return e.run(ctx, "bundle", spec, req.RepoDir, args, nil, nil, nil, nil, req.Timeout)
 }
 
+// ExecListObjectsByType lists all objects in req.RepoDir with their Git object
+// type using `git cat-file --batch-all-objects --batch-check`.
+func (e *SubprocessExecutor) ExecListObjectsByType(ctx context.Context, req ListObjectsRequest) ([]ObjectEntry, error) {
+	if strings.TrimSpace(req.RepoDir) == "" {
+		return nil, ErrEmptyRepoDir
+	}
+	var out bytes.Buffer
+	args := []string{
+		"--git-dir", req.RepoDir,
+		"cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectname)",
+	}
+	spec := SandboxSpec{
+		Repo:     req.Repo,
+		RepoDir:  req.RepoDir,
+		ReadOnly: true,
+	}
+	if err := e.run(ctx, "cat-file", spec, req.RepoDir, args, nil, nil, &out, nil, req.Timeout); err != nil {
+		return nil, err
+	}
+
+	var entries []ObjectEntry
+	scanner := bufio.NewScanner(&out)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		objType, oid, ok := strings.Cut(line, " ")
+		if !ok || objType == "" || oid == "" {
+			continue
+		}
+		entries = append(entries, ObjectEntry{OID: oid, Type: objType})
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("gitexec: parse cat-file batch output: %w", err)
+	}
+	return entries, nil
+}
+
+// ExecPackObjects builds a self-contained packfile (.pack + .idx) at
+// `<OutputPrefix>-<hash>.{pack,idx}` from req.OIDs with optional delta depth bounds.
+func (e *SubprocessExecutor) ExecPackObjects(ctx context.Context, req PackObjectsRequest) (string, error) {
+	if strings.TrimSpace(req.RepoDir) == "" {
+		return "", ErrEmptyRepoDir
+	}
+	prefix := strings.TrimSpace(req.OutputPrefix)
+	if prefix == "" || strings.HasPrefix(prefix, "-") {
+		return "", fmt.Errorf("%w: invalid pack output prefix %q", ErrInvalidRequest, req.OutputPrefix)
+	}
+	if len(req.OIDs) == 0 {
+		return "", fmt.Errorf("%w: pack-objects requires at least one OID", ErrInvalidRequest)
+	}
+	if req.MaxDeltaDepth != nil && *req.MaxDeltaDepth < 0 {
+		return "", fmt.Errorf("%w: max delta depth %d must be >= 0", ErrInvalidRequest, *req.MaxDeltaDepth)
+	}
+
+	var stdinBuf bytes.Buffer
+	for _, oid := range req.OIDs {
+		if !isSafeGitToken(oid) {
+			return "", fmt.Errorf("%w: invalid oid %q", ErrInvalidRequest, oid)
+		}
+		stdinBuf.WriteString(oid)
+		stdinBuf.WriteByte('\n')
+	}
+
+	args := []string{"--git-dir", req.RepoDir, "pack-objects", "--delta-base-offset"}
+	if req.Quiet {
+		args = append(args, "--quiet")
+	}
+	if req.NoReuseDelta {
+		args = append(args, "--no-reuse-delta")
+	}
+	if req.MaxDeltaDepth != nil {
+		args = append(args, "--depth="+strconv.Itoa(*req.MaxDeltaDepth))
+	}
+	args = append(args, prefix)
+
+	var out bytes.Buffer
+	spec := SandboxSpec{
+		Repo:     req.Repo,
+		RepoDir:  req.RepoDir,
+		ReadOnly: false,
+	}
+	if err := e.run(ctx, "pack-objects", spec, req.RepoDir, args, nil, &stdinBuf, &out, nil, req.Timeout); err != nil {
+		return "", err
+	}
+	packHash := strings.TrimSpace(out.String())
+	if packHash == "" {
+		return "", fmt.Errorf("gitexec: pack-objects produced empty pack hash")
+	}
+	return packHash, nil
+}
+
 // ValidateBundleURI strictly validates a bundle-uri value before passing it to
 // `git -c bundle.*.uri=...` flags: must be an http:// or https:// URL with a
 // non-empty host and no control characters, whitespace, or userinfo.
@@ -632,9 +764,10 @@ func isSafeGitToken(v string) bool {
 }
 
 var (
-	_ GitExecutor      = (*SubprocessExecutor)(nil)
-	_ BareRepoExecutor = (*SubprocessExecutor)(nil)
-	_ BundleExecutor   = (*SubprocessExecutor)(nil)
+	_ GitExecutor         = (*SubprocessExecutor)(nil)
+	_ BareRepoExecutor    = (*SubprocessExecutor)(nil)
+	_ BundleExecutor      = (*SubprocessExecutor)(nil)
+	_ PackObjectsExecutor = (*SubprocessExecutor)(nil)
 )
 
 func (e *SubprocessExecutor) run(
