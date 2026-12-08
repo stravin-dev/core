@@ -406,3 +406,317 @@ func TestRepoFlightGroup_ErrorPropagationAndPanicSafety(t *testing.T) {
 		t.Fatalf("leaked %d flight state entries after panic", remaining)
 	}
 }
+
+func TestRepoFlightGroup_NextGenPriorityPromotionAndLinearizability(t *testing.T) {
+	g := newRepoFlightGroup()
+	repo := mustTestRepoKey(t, "acme", "prio-promote")
+
+	var version atomic.Int32
+	version.Store(1)
+
+	f1Started := make(chan struct{})
+	f1Promoted := make(chan struct{})
+	f1Release := make(chan struct{})
+	f1Done := make(chan error, 1)
+
+	// Flight 1 starts as PriorityBackground.
+	bgCtx := WithPriority(context.Background(), PriorityBackground)
+	go func() {
+		f1Done <- g.Do(bgCtx, repo, func(ctx context.Context) error {
+			if got := PriorityFromContext(ctx); got != PriorityBackground {
+				t.Errorf("Flight 1 initial priority = %v, want PriorityBackground", got)
+			}
+			fp := FlightPriorityFromContext(ctx)
+			if fp == nil {
+				t.Errorf("Flight 1 expected non-nil FlightPriority")
+			} else {
+				unsub := fp.Subscribe(func(p Priority) {
+					if p == PriorityInteractive {
+						select {
+						case <-f1Promoted:
+						default:
+							close(f1Promoted)
+						}
+					}
+				})
+				defer unsub()
+			}
+			close(f1Started)
+			<-f1Release
+			if got := PriorityFromContext(ctx); got != PriorityInteractive {
+				t.Errorf("Flight 1 promoted priority = %v, want PriorityInteractive", got)
+			}
+			return nil
+		})
+	}()
+	<-f1Started
+
+	// Write commits after Flight 1 started.
+	version.Store(2)
+
+	// Background waiter queues first on next generation.
+	var f2Runs atomic.Int32
+	var f2ObservedVersion atomic.Int32
+	var f2ObservedPrio atomic.Uint32
+
+	bgWaiterDone := make(chan error, 1)
+	go func() {
+		bgWaiterDone <- g.Do(bgCtx, repo, func(ctx context.Context) error {
+			f2Runs.Add(1)
+			f2ObservedVersion.Store(version.Load())
+			f2ObservedPrio.Store(uint32(PriorityFromContext(ctx)))
+			return nil
+		})
+	}()
+
+	waitForNextWaiters(t, g, repo, 1)
+
+	// Interactive waiter joins the already-queued next generation.
+	intCtx := WithPriority(context.Background(), PriorityInteractive)
+	intWaiterDone := make(chan error, 1)
+	go func() {
+		intWaiterDone <- g.Do(intCtx, repo, func(ctx context.Context) error {
+			f2Runs.Add(1)
+			f2ObservedVersion.Store(version.Load())
+			f2ObservedPrio.Store(uint32(PriorityFromContext(ctx)))
+			return nil
+		})
+	}()
+
+	waitForNextWaiters(t, g, repo, 2)
+
+	// Active Flight 1 must be dynamically promoted via priority inheritance.
+	select {
+	case <-f1Promoted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for active Flight 1 priority inheritance promotion")
+	}
+
+	close(f1Release)
+
+	if err := <-f1Done; err != nil {
+		t.Fatalf("Flight 1 err = %v", err)
+	}
+	if err := <-bgWaiterDone; err != nil {
+		t.Fatalf("bg waiter err = %v", err)
+	}
+	if err := <-intWaiterDone; err != nil {
+		t.Fatalf("interactive waiter err = %v", err)
+	}
+
+	if got := f2Runs.Load(); got != 1 {
+		t.Fatalf("Flight 2 runs = %d, want 1 (coalesced)", got)
+	}
+	if got := f2ObservedVersion.Load(); got != 2 {
+		t.Fatalf("Flight 2 version = %d, want 2 (linearizability)", got)
+	}
+	if got := Priority(f2ObservedPrio.Load()); got != PriorityInteractive {
+		t.Fatalf("Flight 2 priority = %v, want PriorityInteractive", got)
+	}
+}
+
+func TestRepoFlightGroup_InteractiveWaiterCancelRevertsNextGenPriority(t *testing.T) {
+	g := newRepoFlightGroup()
+	repo := mustTestRepoKey(t, "acme", "prio-revert")
+
+	f1Started := make(chan struct{})
+	f1Release := make(chan struct{})
+	f1Done := make(chan error, 1)
+
+	bgCtx := WithPriority(context.Background(), PriorityBackground)
+	go func() {
+		f1Done <- g.Do(bgCtx, repo, func(ctx context.Context) error {
+			close(f1Started)
+			<-f1Release
+			return nil
+		})
+	}()
+	<-f1Started
+
+	var f2Prio atomic.Uint32
+	bgWaiterDone := make(chan error, 1)
+	go func() {
+		bgWaiterDone <- g.Do(bgCtx, repo, func(ctx context.Context) error {
+			f2Prio.Store(uint32(PriorityFromContext(ctx)))
+			return nil
+		})
+	}()
+	waitForNextWaiters(t, g, repo, 1)
+
+	intCtx, cancelInt := context.WithCancel(WithPriority(context.Background(), PriorityInteractive))
+	intWaiterDone := make(chan error, 1)
+	go func() {
+		intWaiterDone <- g.Do(intCtx, repo, func(ctx context.Context) error {
+			f2Prio.Store(uint32(PriorityFromContext(ctx)))
+			return nil
+		})
+	}()
+	waitForNextWaiters(t, g, repo, 2)
+
+	// Cancel the interactive waiter before Flight 2 begins.
+	cancelInt()
+	if err := <-intWaiterDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled interactive waiter err = %v, want context.Canceled", err)
+	}
+	waitForNextWaiters(t, g, repo, 1)
+
+	close(f1Release)
+	if err := <-f1Done; err != nil {
+		t.Fatalf("Flight 1 err = %v", err)
+	}
+	if err := <-bgWaiterDone; err != nil {
+		t.Fatalf("bg waiter err = %v", err)
+	}
+
+	if got := Priority(f2Prio.Load()); got != PriorityBackground {
+		t.Fatalf("Flight 2 priority after interactive cancel = %v, want PriorityBackground", got)
+	}
+}
+
+func TestRepoFlightGroup_LeaderCancelKeepsFlightAliveForRemainingWaiters(t *testing.T) {
+	g := newRepoFlightGroup()
+	repo := mustTestRepoKey(t, "acme", "leader-cancel")
+
+	f1Started := make(chan struct{})
+	f1Release := make(chan struct{})
+	f1Done := make(chan error, 1)
+	go func() {
+		f1Done <- g.Do(context.Background(), repo, func(ctx context.Context) error {
+			close(f1Started)
+			<-f1Release
+			return nil
+		})
+	}()
+	<-f1Started
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+
+	f2Started := make(chan struct{})
+	f2Release := make(chan struct{})
+	var f2CtxErr atomic.Value
+
+	fn2 := func(ctx context.Context) error {
+		close(f2Started)
+		<-f2Release
+		if err := ctx.Err(); err != nil {
+			f2CtxErr.Store(err)
+			return err
+		}
+		return nil
+	}
+
+	w1Done := make(chan error, 1)
+	w2Done := make(chan error, 1)
+	go func() { w1Done <- g.Do(ctx1, repo, fn2) }()
+	go func() { w2Done <- g.Do(ctx2, repo, fn2) }()
+	waitForNextWaiters(t, g, repo, 2)
+
+	// Start Flight 2 and wait until it is running.
+	close(f1Release)
+	if err := <-f1Done; err != nil {
+		t.Fatalf("Flight 1 err = %v", err)
+	}
+	<-f2Started
+
+	// Cancel W1 (whether W1 is leader or follower, Flight 2 must stay alive for W2).
+	cancel1()
+	if err := <-w1Done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("w1 err = %v, want context.Canceled", err)
+	}
+
+	// Release Flight 2; W2 must succeed without seeing cancellation.
+	close(f2Release)
+	if err := <-w2Done; err != nil {
+		t.Fatalf("w2 err = %v, want nil", err)
+	}
+	if v := f2CtxErr.Load(); v != nil {
+		t.Fatalf("Flight 2 observed cancelled context while W2 was active: %v", v)
+	}
+
+	// Now verify cancelling ALL waiters on a running coalesced flight cancels fn's ctx.
+	f3Started := make(chan struct{})
+	f3Release := make(chan struct{})
+	f3Done := make(chan error, 1)
+	go func() {
+		f3Done <- g.Do(context.Background(), repo, func(ctx context.Context) error {
+			close(f3Started)
+			<-f3Release
+			return nil
+		})
+	}()
+	<-f3Started
+
+	a1Ctx, cancelA1 := context.WithCancel(context.Background())
+	a2Ctx, cancelA2 := context.WithCancel(context.Background())
+	f4Started := make(chan struct{})
+	f4Canceled := make(chan struct{})
+	fn4 := func(ctx context.Context) error {
+		close(f4Started)
+		<-ctx.Done()
+		close(f4Canceled)
+		return ctx.Err()
+	}
+	a1Done := make(chan error, 1)
+	a2Done := make(chan error, 1)
+	go func() { a1Done <- g.Do(a1Ctx, repo, fn4) }()
+	go func() { a2Done <- g.Do(a2Ctx, repo, fn4) }()
+	waitForNextWaiters(t, g, repo, 2)
+
+	close(f3Release)
+	if err := <-f3Done; err != nil {
+		t.Fatalf("Flight 3 err = %v", err)
+	}
+	<-f4Started
+
+	cancelA1()
+	cancelA2()
+	if err := <-a1Done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("a1 err = %v, want context.Canceled", err)
+	}
+	if err := <-a2Done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("a2 err = %v, want context.Canceled", err)
+	}
+	select {
+	case <-f4Canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Flight 4 ctx cancellation after all waiters cancelled")
+	}
+
+	// Ensure state map cleans up once Flight 4 finishes.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		g.mu.Lock()
+		n := len(g.states)
+		g.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("leaked %d flight state entries", n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func waitForNextWaiters(t *testing.T, g *repoFlightGroup, repo tenant.RepoKey, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		g.mu.Lock()
+		st := g.states[repo]
+		queued := 0
+		if st != nil && st.next != nil {
+			queued = st.next.waiters
+		}
+		g.mu.Unlock()
+		if queued == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d waiters (got %d)", want, queued)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
