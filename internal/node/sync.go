@@ -120,6 +120,7 @@ type Materializer struct {
 	metrics                *Metrics
 	logger                 *slog.Logger
 	maxConcurrency         int
+	packSem                *cache.PrioritySemaphore
 	pruneReconcileInterval time.Duration
 	auxRefreshInterval     time.Duration
 	refFlights             *refLoadFlightGroup
@@ -199,6 +200,7 @@ func NewMaterializer(cfg MaterializerConfig) (*Materializer, error) {
 		metrics:                cfg.Metrics,
 		logger:                 logger,
 		maxConcurrency:         maxConc,
+		packSem:                cache.NewPrioritySemaphore(maxConc),
 		pruneReconcileInterval: reconcileInterval,
 		auxRefreshInterval:     auxInterval,
 		refFlights:             newRefLoadFlightGroup(),
@@ -829,7 +831,6 @@ func (m *Materializer) fetchAndInstallPacks(ctx context.Context, repo tenant.Rep
 	fetchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	sem := make(chan struct{}, m.maxConcurrency)
 	var (
 		wg       sync.WaitGroup
 		mu       sync.Mutex
@@ -852,13 +853,11 @@ func (m *Materializer) fetchAndInstallPacks(ctx context.Context, repo tenant.Rep
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-fetchCtx.Done():
-				recordErr(fetchCtx.Err())
+			if err := m.packSem.Acquire(fetchCtx); err != nil {
+				recordErr(err)
 				return
 			}
+			defer m.packSem.Release()
 
 			if err := m.fetchAndInstallOnePack(fetchCtx, repo, packID); err != nil {
 				recordErr(err)
