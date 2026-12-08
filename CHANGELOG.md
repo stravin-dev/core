@@ -1,3 +1,11 @@
+# [1.33.0](https://github.com/stravin-dev/core/compare/v1.32.1...v1.33.0) (2026-12-08)
+
+
+### Features
+
+* **pack:** add opt-in tree-only and shallow-delta pack mode in stravin-pack ([914a3ee](https://github.com/stravin-dev/core/commit/914a3ee445d9af0b49b3119571b54eef579621da))
+* **pack:** add opt-in tree-only and shallow-delta pack mode in stravin-pack ([#249](https://github.com/stravin-dev/core/issues/249)) ([453a821](https://github.com/stravin-dev/core/commit/453a8217b678a3a7e636c5a031075e882ddefdc4))
+
 ## [1.32.1](https://github.com/stravin-dev/core/compare/v1.32.0...v1.32.1) (2026-12-08)
 
 
