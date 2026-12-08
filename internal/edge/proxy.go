@@ -457,15 +457,22 @@ func (p *WireProxy) proxyAttempt(
 			if grpcD != nil && isNotServingOrDraining(recvErr) {
 				grpcD.evictConn(peer, pc)
 			}
-			var sendErr error
+			var (
+				sendErr    error
+				sendExited bool
+			)
 			if stdin == nil {
 				// nil-stdin pumpStdin only sends an EOF frame and exits promptly;
 				// wait for it so no sender goroutine lingers across retries.
 				sendErr = <-sendErrCh
+				sendExited = true
 			} else {
-				sendErr = nonBlockingErr(sendErrCh)
+				sendErr, sendExited = nonBlockingErr(sendErrCh)
 			}
-			committed := responseCommitted || (payloadCommitted != nil && payloadCommitted.Load())
+			// Never retry with a non-nil stdin unless pumpStdin has already exited
+			// without entering stdin.Read; otherwise a retry would call Read concurrently
+			// on a non-thread-safe reader or drop already-read payload bytes.
+			committed := responseCommitted || (stdin != nil && (!sendExited || payloadCommitted.Load()))
 			if sendErr != nil && !errors.Is(sendErr, context.Canceled) {
 				return 1, committed, sendErr
 			}
@@ -489,8 +496,9 @@ func (p *WireProxy) proxyAttempt(
 	}
 
 	cancel()
-	committed := responseCommitted || (payloadCommitted != nil && payloadCommitted.Load())
-	if sendErr := nonBlockingErr(sendErrCh); sendErr != nil && !errors.Is(sendErr, context.Canceled) {
+	sendErr, sendExited := nonBlockingErr(sendErrCh)
+	committed := responseCommitted || (stdin != nil && (!sendExited || payloadCommitted.Load()))
+	if sendErr != nil && !errors.Is(sendErr, context.Canceled) {
 		return 1, committed, sendErr
 	}
 	return exitCode, committed, nil
@@ -508,11 +516,11 @@ func pumpStdin(ctx context.Context, stdin io.Reader, stream rpc.GitWireStream, p
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		payloadCommitted.Store(true)
 		n, readErr := stdin.Read(buf)
 		if n > 0 {
 			chunk := make([]byte, n)
 			copy(chunk, buf[:n])
-			payloadCommitted.Store(true)
 			if sendErr := stream.Send(&rpc.Frame{Data: chunk}); sendErr != nil {
 				// gRPC SendMsg returns io.EOF when the server terminates the stream;
 				// stop sending so stream.Recv surfaces the real gRPC status error.
@@ -555,11 +563,11 @@ func isNotServingOrDraining(err error) bool {
 		strings.Contains(msg, "keepalive ping failed")
 }
 
-func nonBlockingErr(ch <-chan error) error {
+func nonBlockingErr(ch <-chan error) (error, bool) {
 	select {
 	case err := <-ch:
-		return err
+		return err, true
 	default:
-		return nil
+		return nil, false
 	}
 }

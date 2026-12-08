@@ -381,6 +381,121 @@ func TestWireProxy_DrainFaultInjection_RealGRPCFailover(t *testing.T) {
 	}
 }
 
+type blockingStdinReader struct {
+	enteredOnce sync.Once
+	readEntered chan struct{}
+	unblock     chan struct{}
+	active      atomic.Int32
+	maxActive   atomic.Int32
+	calls       atomic.Int32
+	wg          sync.WaitGroup
+	// Intentionally non-atomic so go test -race catches any concurrent Read call.
+	nonAtomicReads int
+}
+
+func (r *blockingStdinReader) Read(_ []byte) (int, error) {
+	r.wg.Add(1)
+	defer r.wg.Done()
+
+	r.calls.Add(1)
+	cur := r.active.Add(1)
+	defer r.active.Add(-1)
+	for {
+		prev := r.maxActive.Load()
+		if cur <= prev || r.maxActive.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	r.nonAtomicReads++
+	r.enteredOnce.Do(func() { close(r.readEntered) })
+	<-r.unblock
+	return 0, io.EOF
+}
+
+func TestWireProxy_WarmNotServingBlockingStdinNoRetry(t *testing.T) {
+	var (
+		notServing atomic.Bool
+		peer1Calls atomic.Int32
+		peer2Calls atomic.Int32
+	)
+	stdin := &blockingStdinReader{
+		readEntered: make(chan struct{}),
+		unblock:     make(chan struct{}),
+	}
+	var unblockOnce sync.Once
+	unblockStdin := func() {
+		unblockOnce.Do(func() { close(stdin.unblock) })
+	}
+	t.Cleanup(func() {
+		unblockStdin()
+		stdin.wg.Wait()
+	})
+
+	peer1, _, _ := startHealthTestNode(t, funcGitWireHandler(func(ctx context.Context, meta rpc.RequestMeta, stream rpc.GitWireStream) error {
+		if notServing.Load() {
+			peer1Calls.Add(1)
+			select {
+			case <-stdin.readEntered:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return status.Error(codes.Unavailable, rpc.NotServingMessage)
+		}
+		return proxyEchoHandler{}.HandleGitWire(ctx, meta, stream)
+	}), grpc_health_v1.HealthCheckResponse_SERVING)
+
+	peer2, _, _ := startHealthTestNode(t, funcGitWireHandler(func(ctx context.Context, meta rpc.RequestMeta, stream rpc.GitWireStream) error {
+		peer2Calls.Add(1)
+		return proxyEchoHandler{}.HandleGitWire(ctx, meta, stream)
+	}), grpc_health_v1.HealthCheckResponse_SERVING)
+
+	router := NewRendezvousRouter([]string{peer1, peer2})
+	dialer, err := NewGRPCNodeDialerWithConfig(rpc.TransportConfig{AllowInsecure: true})
+	if err != nil {
+		t.Fatalf("NewGRPCNodeDialerWithConfig: %v", err)
+	}
+	t.Cleanup(func() { _ = dialer.Close() })
+
+	proxy, err := NewWireProxy(dialer, WithPeerRanker(router), WithConnectRetryPolicy(2, time.Millisecond))
+	if err != nil {
+		t.Fatalf("NewWireProxy: %v", err)
+	}
+
+	meta := rpc.RequestMeta{
+		TenantID:  "acme",
+		RepoID:    "core",
+		Operation: rpc.OpReceivePack,
+	}
+
+	// 1. Warm up a healthy pooled connection to peer1 so readiness probe is skipped.
+	var warmOut bytes.Buffer
+	if exitCode, err := proxy.ProxyStream(context.Background(), peer1, meta, nil, &warmOut, nil); err != nil || exitCode != 0 {
+		t.Fatalf("warm ProxyStream to peer1 failed: exitCode=%d err=%v", exitCode, err)
+	}
+
+	// 2. Peer1 begins rejecting streams with NOT_SERVING while pumpStdin is blocked in stdin.Read.
+	notServing.Store(true)
+	_, err = proxy.ProxyStream(context.Background(), peer1, meta, stdin, io.Discard, nil)
+	unblockStdin()
+	stdin.wg.Wait()
+
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("status.Code(err) = %v (err=%v), want Unavailable", status.Code(err), err)
+	}
+	if got := peer1Calls.Load(); got != 1 {
+		t.Fatalf("peer1Calls = %d, want 1", got)
+	}
+	if got := peer2Calls.Load(); got != 0 {
+		t.Fatalf("peer2Calls = %d, want 0 (must not failover while stdin reader is active)", got)
+	}
+	if got := stdin.calls.Load(); got != 1 {
+		t.Fatalf("stdin.Read calls = %d, want 1", got)
+	}
+	if got := stdin.maxActive.Load(); got != 1 {
+		t.Fatalf("max concurrent stdin.Read = %d, want 1", got)
+	}
+}
+
 func TestRendezvousRouter_RankNodes(t *testing.T) {
 	repo := tenant.RepoKey{TenantID: "acme", RepoID: "core"}
 	r := NewRendezvousRouter([]string{"node-a:9090", "node-b:9090", "node-c:9090"})
