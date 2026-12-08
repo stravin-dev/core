@@ -1,3 +1,11 @@
+# [1.31.0](https://github.com/stravin-dev/core/compare/v1.30.0...v1.31.0) (2026-12-08)
+
+
+### Features
+
+* **rpc,node:** add BatchGetBlobs, BatchGetTrees, and BatchStat to GitData gRPC API ([560f019](https://github.com/stravin-dev/core/commit/560f019ed8f03c072d2d8b75a2899fa244deeb2d))
+* **rpc,node:** add BatchGetBlobs, BatchGetTrees, and BatchStat to GitData gRPC API ([#246](https://github.com/stravin-dev/core/issues/246)) ([eaf52bb](https://github.com/stravin-dev/core/commit/eaf52bb25743f3eb8fd05bb93bd51a39d5c5cdc9))
+
 # [1.30.0](https://github.com/stravin-dev/core/compare/v1.29.0...v1.30.0) (2026-12-07)
 
 
